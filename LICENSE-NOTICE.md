@@ -1,9 +1,8 @@
 # Licensing & Attribution Notice
 
 ## Open-Source License
-The Fair Trade Data Protocol (FTDP) monorepo—including the protocol specification (`spec/`), EVM smart contracts (`contracts/`), Solana Anchor programs (`contracts-solana/`), TypeScript SDK (`sdk/`), FTDP Reference Node & LensVM crate (`node/`), and FTDP Portal (`apps/portal/`)—is licensed under **MIT** (see [LICENSE](./LICENSE)), aligning with Source Network's `defradb.rs` (Apache-2.0 OR MIT).
+The `@ftdp/eth-splitter` standalone package (`contracts/splitter/`, `contracts/interfaces/`, `scripts/`, and `test/`) is licensed under **MIT** (see [LICENSE](./LICENSE)).
 
 ## Upstream Component Attributions
-- **Constant-Time MultiSplitter**: Hardened and extended from the Constant-Time Splitting (CTS) reference implementation (EVM & Solana).
-- **OpenZeppelin Contracts v5**: MIT-licensed security primitives (`ReentrancyGuard`, `SafeERC20`, `Clones`, `EIP712`, `MerkleProof`, `ERC20Votes`, `Governor`).
-- **Source Network `defradb.rs`**: Dual-licensed Apache-2.0 OR MIT (strictly excluding the BSL 1.1 Go binary).
+- **OpenZeppelin Contracts v5**: MIT-licensed security primitives (`ReentrancyGuard`, `SafeERC20`, `EIP712`, `ECDSA`, `Nonces`, `ERC20Permit`, `ERC20Votes`).
+- **v1 Legacy Attribution & v2 Clean-Room Migration**: Selected v1 splitter base files carry upstream CTS attribution headers (`Copyright 2022-2025 Dingbat Soy LLC`, MIT). The `@ftdp/eth-splitter` v2 roadmap re-bases onto clean-room MIT `streamy-eth-splitter` with: (1) OpenZeppelin `Math.mulDiv` + `received > recorded` guard, (2) batched `saveRPS()` + `activeShareholders` counter, (3) clean-room `VotesSplitterShare` (`ERC20Votes`) + EIP-712 `setBeneficiaryMeta`, and (4) configurable EIP-712 domain names.
