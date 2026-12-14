@@ -102,11 +102,11 @@ async function main() {
     assert.strictEqual(await splitter.call("availableAllotment", bob.address, usdc.address), parseUnits("200", 6));
 
     await expectRevert(
-      splitter.tx(alice, "recoverFrozenTokens", [bonus.address, alice.address]),
+      splitter.tx(alice, "recoverFrozenTokens", [bonus.address, alice.address, parseEther("25")]),
       "NotOwner",
       splitter.iface
     );
-    await splitter.tx(admin, "recoverFrozenTokens", [bonus.address, admin.address]);
+    await splitter.tx(admin, "recoverFrozenTokens", [bonus.address, admin.address, parseEther("25")]);
     assert.strictEqual(await bonus.call("balanceOf", admin.address), parseEther("25"));
   });
 

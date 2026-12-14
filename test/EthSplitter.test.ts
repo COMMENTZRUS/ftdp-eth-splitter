@@ -59,11 +59,10 @@ describe("@ftdp/eth-splitter Hardhat Suite", function () {
     expect(await splitter.availableAllotment(alice.address, usdcAddr)).to.equal(parseUnits("200", 6));
     expect(await splitter.availableAllotment(bob.address, usdcAddr)).to.equal(parseUnits("200", 6));
 
-    await expect(splitter.connect(alice).recoverFrozenTokens(bonusAddr, alice.address)).to.be.revertedWithCustomError(
-      splitter,
-      "NotOwner"
-    );
-    await splitter.connect(admin).recoverFrozenTokens(bonusAddr, admin.address);
+    await expect(
+      splitter.connect(alice).recoverFrozenTokens(bonusAddr, alice.address, parseEther("25"))
+    ).to.be.revertedWithCustomError(splitter, "NotOwner");
+    await splitter.connect(admin).recoverFrozenTokens(bonusAddr, admin.address, parseEther("25"));
     expect(await bonus.balanceOf(admin.address)).to.equal(parseEther("25"));
   });
 });
