@@ -87,7 +87,7 @@ async function main() {
     const splitter = await env.deploy(owner, "ERC20SharesSplitter", []);
     const share = await env.deploy(owner, "DynamicSplitterShare", []);
 
-    await splitter.tx(owner, "initWithAdmin", [share.address, [usdc.address], ZeroAddress, 0, admin.address]);
+    await splitter.tx(owner, "initWithAdmin", [share.address, admin.address, [usdc.address], ZeroAddress, 0]);
     await share.tx(owner, "init", [splitter.address, "Union Share", "USH", 0, alice.address, admin.address]);
 
     await usdc.tx(owner, "mint", [splitter.address, parseUnits("400", 6)]);

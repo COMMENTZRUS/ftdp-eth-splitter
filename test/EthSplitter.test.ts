@@ -45,7 +45,7 @@ describe("@ftdp/eth-splitter Hardhat Suite", function () {
     const splitter = await Splitter.deploy();
     const share = await Share.deploy();
 
-    await splitter.initWithAdmin(await share.getAddress(), [usdcAddr], ZeroAddress, 0, admin.address);
+    await splitter.initWithAdmin(await share.getAddress(), admin.address, [usdcAddr], ZeroAddress, 0);
     await share.init(await splitter.getAddress(), "Union Share", "USH", 0, alice.address, admin.address);
 
     await usdc.mint(await splitter.getAddress(), parseUnits("400", 6));
