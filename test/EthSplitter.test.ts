@@ -10,7 +10,7 @@ describe("@ftdp/eth-splitter Hardhat Suite", function () {
     const usdcAddr = await usdc.getAddress();
 
     const Splitter = await ethers.getContractFactory("AdminControlledSplitter");
-    const splitter = await Splitter.deploy(owner.address);
+    const splitter = await Splitter.deploy(ZeroAddress);
     await splitter.init(admin.address, [ZeroAddress, usdcAddr], ZeroAddress, 0);
 
     await usdc.mint(await splitter.getAddress(), parseUnits("1000", 6));

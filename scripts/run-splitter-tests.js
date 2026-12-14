@@ -15,7 +15,7 @@ async function main() {
 
   await runTest("AdminControlledSplitter: multi-token 1e27 RPS + zero-share holding & releaseUnallocated", async () => {
     const usdc = await env.deploy(owner, "MockERC20", ["USD Coin", "USDC", 6]);
-    const splitter = await env.deploy(owner, "AdminControlledSplitter", [owner.address]);
+    const splitter = await env.deploy(owner, "AdminControlledSplitter", [ZeroAddress]);
     await splitter.tx(owner, "init", [admin.address, [ZeroAddress, usdc.address], ZeroAddress, 0]);
 
     // Pre-fund 1000 USDC while totalShares == 0 -> held in unallocated
@@ -43,10 +43,10 @@ async function main() {
 
   await runTest("AutoPullSplitter: 2-tier cascading on-demand pull during withdrawAll", async () => {
     const usdc = await env.deploy(owner, "MockERC20", ["USD Coin", "USDC", 6]);
-    const root = await env.deploy(owner, "AdminControlledSplitter", [owner.address]);
+    const root = await env.deploy(owner, "AdminControlledSplitter", [ZeroAddress]);
     await root.tx(owner, "init", [admin.address, [usdc.address], ZeroAddress, 0]);
 
-    const sub = await env.deploy(owner, "AdminControlledSplitter", [owner.address]);
+    const sub = await env.deploy(owner, "AdminControlledSplitter", [ZeroAddress]);
     await sub.tx(owner, "init", [admin.address, [usdc.address], root.address, 0]);
 
     await root.tx(admin, "setShares", [sub.address, 100]);
@@ -65,7 +65,7 @@ async function main() {
   });
 
   await runTest("ReentrancyGuard: blocks native ETH reentrancy on withdrawAll", async () => {
-    const splitter = await env.deploy(owner, "AdminControlledSplitter", [owner.address]);
+    const splitter = await env.deploy(owner, "AdminControlledSplitter", [ZeroAddress]);
     await splitter.tx(owner, "init", [admin.address, [ZeroAddress], ZeroAddress, 0]);
     const attacker = await env.deploy(owner, "ReentrantReceiver", [splitter.address]);
 
