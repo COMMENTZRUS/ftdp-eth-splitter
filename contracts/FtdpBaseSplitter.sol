@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
+import {Nonces} from "@openzeppelin/contracts/utils/Nonces.sol";
+import {IFtdpSplitter} from "./IFtdpSplitter.sol";
+
+/**
+ * @title FtdpBaseSplitter
+ * @notice Clean-room MIT Constant-Time Splitting (CTS) accounting engine for FTDP Data Unions
+ *         and downstream ecosystem contracts.
+ *
+ * Security invariants enforced:
+ *  1. Multi-token saveRPS() never exits early on a token with zero new receipts (`continue`, never `return`).
+ *  2. 1e30 fixed-point RPS scaling via OpenZeppelin Math.mulDiv prevents overflow and dust griefing
+ *     across 6-decimal USDC and 18-decimal ERC20 shares.
+ *  3. `received > recorded` guards protect against fee-on-transfer / rebasing underflows.
+ *  4. Funds arriving when `totalShares() == 0` are parked in `unallocatedBalance[token]` until released
+ *     or swept, preventing the first shareholder added from capturing 100% of prior balances.
+ *  5. Withdrawals use SafeERC20 and low-level `.call{value: amount}("")` under ReentrancyGuard.
+ *  6. Configurable EIP-712 domain supports gasless `setBeneficiaryMeta` and subclass meta-transactions.
+ */
+abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    /// @notice Bitmask flag: require `msg.sender == shareholder` to trigger withdrawals.
+    uint256 public constant CONFIG_REQUIRE_SELF_WITHDRAW = 1;
+
+    /// @notice High-precision fixed-point scale (1e30) to prevent truncation on 6-decimal tokens like USDC.
+    uint256 public constant RPS_SCALE = 1e30;
+
+    /// @notice EIP-712 typehash for gasless beneficiary redirection.
+    bytes32 public constant SET_BENEFICIARY_TYPEHASH =
+        keccak256("SetBeneficiary(address user,address beneficiary,uint256 deadline,uint256 nonce)");
+
+    error AlreadyInitialized();
+    error NotInitialized();
+    error ZeroAddress();
+    error InvalidUpstream(address upstream);
+    error TokenNotSupported(address token);
+    error TokenAlreadySupported(address token);
+    error SharesAlreadyIssued();
+    error NoTokensSpecified();
+    error WithdrawProhibited();
+    error InsufficientAllotment(uint256 requested, uint256 available);
+    error InsufficientUnallocated(uint256 requested, uint256 available);
+    error NoActiveShares();
+    error EthTransferFailed(address to, uint256 amount);
+    error TokenIsSupported(address token);
+    error SignatureExpired(uint256 deadline, uint256 currentTime);
+    error InvalidSignature();
+
+    event TokenAdded(address indexed token);
+    event RevenueAccounted(address indexed token, uint256 accountedAmount, uint256 newRPS);
+    event UnallocatedParked(address indexed token, uint256 amount);
+    event UnallocatedReleasedToPool(address indexed token, uint256 amount);
+    event UnallocatedSwept(address indexed token, address indexed recipient, uint256 amount);
+    event Withdrawal(address indexed shareholder, address indexed token, address indexed to, uint256 amount);
+    event BeneficiaryUpdated(address indexed shareholder, address indexed beneficiary);
+    event UpstreamSplitterUpdated(address indexed upstreamSplitter);
+
+    struct BalanceInfo {
+        uint256 accrual;
+        uint256 withdrawn;
+        uint256 rpsAtLastShareChange;
+    }
+
+    // Per-token global accounting state
+    mapping(address => uint256) internal _lastRecordedRPS;
+    mapping(address => uint256) internal _lastRecordedTotalReceipts;
+    mapping(address => uint256) public override totalWithdrawn;
+    /// @notice Funds that arrived while totalShares() == 0.
+    mapping(address => uint256) public override unallocatedBalance;
+
+    // (shareholder => token => BalanceInfo)
+    mapping(address => mapping(address => BalanceInfo)) public balanceInfo;
+
+    // Supported tokens list (address(0) represents native ETH)
+    address[] public supportedTokens;
+    mapping(address => bool) private _supportedTokensMap;
+
+    // Optional per-shareholder beneficiary redirect (defaults to shareholder if unset)
+    mapping(address => address) private _beneficiaries;
+
+    // Optional upstream splitter for chained auto-pull budgets
+    IFtdpSplitter public upstreamSplitter;
+
+    // Bitmask configuration options
+    uint256 public configOptions;
+
+    // Explicit initialization flag (prevents uninitialized clone misuse)
+    bool public initialized;
+
+    constructor(string memory eip712Name_, string memory eip712Version_)
+        EIP712(
+            bytes(eip712Name_).length > 0 ? eip712Name_ : "FTDPDataUnion",
+            bytes(eip712Version_).length > 0 ? eip712Version_ : "1"
+        )
+    {}
+
+    function totalShares() public view virtual override returns (uint256);
+    function shares(address shareholder) public view virtual override returns (uint256);
+
+    receive() external payable virtual {
+        if (!tokenSupported(address(0))) revert TokenNotSupported(address(0));
+    }
+
+    function domainSeparatorV4() external view returns (bytes32) {
+        return _domainSeparatorV4();
+    }
+
+    // solhint-disable-next-line func-name-mixedcase
+    function DOMAIN_SEPARATOR() external view returns (bytes32) {
+        return _domainSeparatorV4();
+    }
+
+    function supportedTokensLength() external view returns (uint256) {
+        return supportedTokens.length;
+    }
+
+    function supportedTokensAll() external view override returns (address[] memory) {
+        return supportedTokens;
+    }
+
+    function tokenSupported(address token) public view override returns (bool) {
+        return _supportedTokensMap[token];
+    }
+
+    function unallocated(address token) external view returns (uint256) {
+        return unallocatedBalance[token];
+    }
+
+    function beneficiaryOf(address shareholder) public view override returns (address) {
+        address b = _beneficiaries[shareholder];
+        return b == address(0) ? shareholder : b;
+    }
+
+    function beneficiary(address user) public view returns (address) {
+        return beneficiaryOf(user);
+    }
+
+    function setBeneficiary(address newBeneficiary) external {
+        _setBeneficiary(msg.sender, newBeneficiary);
+    }
+
+    /**
+     * @notice Gasless EIP-712 meta-transaction allowing a shareholder to redirect withdrawals.
+     */
+    function setBeneficiaryMeta(
+        address user,
+        address beneficiary_,
+        uint256 deadline,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external {
+        if (!initialized) revert NotInitialized();
+        if (user == address(0)) revert ZeroAddress();
+        if (block.timestamp >= deadline) revert SignatureExpired(deadline, block.timestamp);
+        uint256 currentNonce = _useNonce(user);
+        bytes32 structHash = keccak256(
+            abi.encode(SET_BENEFICIARY_TYPEHASH, user, beneficiary_, deadline, currentNonce)
+        );
+        address recovered = ECDSA.recover(_hashTypedDataV4(structHash), v, r, s);
+        if (recovered != user) revert InvalidSignature();
+        _setBeneficiary(user, beneficiary_);
+    }
+
+    function _setBeneficiary(address user, address newBeneficiary) internal {
+        _beneficiaries[user] = newBeneficiary;
+        emit BeneficiaryUpdated(user, newBeneficiary == address(0) ? user : newBeneficiary);
+    }
+
+    function _directTotalReceived(address token) internal view returns (uint256) {
+        uint256 bal = token == address(0) ? address(this).balance : IERC20(token).balanceOf(address(this));
+        return bal + totalWithdrawn[token];
+    }
+
+    function totalReceived(address token) public view virtual override returns (uint256) {
+        uint256 direct = _directTotalReceived(token);
+        IFtdpSplitter upstream = upstreamSplitter;
+        if (address(upstream) == address(0)) return direct;
+        return direct + upstream.availableAllotment(address(this), token);
+    }
+
+    function _unaccountedTokens(address token) internal view returns (uint256) {
+        uint256 received = totalReceived(token);
+        uint256 recorded = _lastRecordedTotalReceipts[token];
+        return received > recorded ? received - recorded : 0;
+    }
+
+    function receiptsPerShare(address token) public view virtual override returns (uint256) {
+        uint256 ts = totalShares();
+        if (ts == 0) return _lastRecordedRPS[token];
+        uint256 unaccounted = _unaccountedTokens(token);
+        if (unaccounted == 0) return _lastRecordedRPS[token];
+        return _lastRecordedRPS[token] + Math.mulDiv(unaccounted, RPS_SCALE, ts);
+    }
+
+    function _unrecordedAllotment(address shareholder, address token) internal view returns (uint256) {
+        uint256 holderShares = shares(shareholder);
+        if (holderShares == 0 || totalShares() == 0) return 0;
+        BalanceInfo storage bal = balanceInfo[shareholder][token];
+        uint256 currentRPS = receiptsPerShare(token);
+        return Math.mulDiv(holderShares, currentRPS - bal.rpsAtLastShareChange, RPS_SCALE);
+    }
+
+    function totalAllotment(address shareholder, address token) public view override returns (uint256) {
+        if (!tokenSupported(token)) return 0;
+        BalanceInfo storage bal = balanceInfo[shareholder][token];
+        return bal.accrual + _unrecordedAllotment(shareholder, token);
+    }
+
+    function withdrawn(address shareholder, address token) public view override returns (uint256) {
+        if (!tokenSupported(token)) return 0;
+        return balanceInfo[shareholder][token].withdrawn;
+    }
+
+    function availableAllotment(address shareholder, address token) public view override returns (uint256) {
+        return totalAllotment(shareholder, token) - withdrawn(shareholder, token);
+    }
+
+    function _addSupportedToken(address token) internal {
+        if (totalShares() != 0) revert SharesAlreadyIssued();
+        if (_supportedTokensMap[token]) revert TokenAlreadySupported(token);
+        supportedTokens.push(token);
+        _supportedTokensMap[token] = true;
+        emit TokenAdded(token);
+    }
+
+    function _setUpstreamSplitter(address newUpstream) internal {
+        if (newUpstream == address(this)) revert InvalidUpstream(newUpstream);
+        saveRPS();
+        upstreamSplitter = IFtdpSplitter(newUpstream);
+        emit UpstreamSplitterUpdated(newUpstream);
+    }
+
+    /**
+     * @notice Pulls any pending upstream allotment and checkpoints RPS across ALL supported tokens.
+     * @dev Uses `continue` on zero unaccounted tokens, guards against `received <= recorded`, and
+     *      ceiling-accounts distributed tokens so sub-unit remainders carry forward safely without
+     *      insolvency or dust griefing.
+     */
+    function saveRPS() public virtual override {
+        uint256 ts = totalShares();
+        uint256 len = supportedTokens.length;
+
+        IFtdpSplitter upstream = upstreamSplitter;
+        if (address(upstream) != address(0)) {
+            for (uint256 i = 0; i < len; i++) {
+                address token = supportedTokens[i];
+                if (upstream.availableAllotment(address(this), token) > 0) {
+                    upstream.withdrawAll(address(this), token);
+                }
+            }
+        }
+
+        for (uint256 i = 0; i < len; i++) {
+            address token = supportedTokens[i];
+            uint256 direct = _directTotalReceived(token);
+            uint256 recorded = _lastRecordedTotalReceipts[token];
+            uint256 unaccounted = direct > recorded ? direct - recorded : 0;
+            if (unaccounted == 0) continue;
+
+            if (ts == 0) {
+                unallocatedBalance[token] += unaccounted;
+                _lastRecordedTotalReceipts[token] += unaccounted;
+                emit UnallocatedParked(token, unaccounted);
+                continue;
+            }
+
+            uint256 deltaRPS = Math.mulDiv(unaccounted, RPS_SCALE, ts);
+            if (deltaRPS == 0) continue;
+
+            uint256 accounted = Math.mulDiv(deltaRPS, ts, RPS_SCALE, Math.Rounding.Ceil);
+            if (accounted > unaccounted) accounted = unaccounted;
+            _lastRecordedTotalReceipts[token] += accounted;
+            _lastRecordedRPS[token] += deltaRPS;
+
+            emit RevenueAccounted(token, accounted, _lastRecordedRPS[token]);
+        }
+    }
+
+    function _releaseUnallocatedToPool(address token, uint256 amount) internal {
+        if (!tokenSupported(token)) revert TokenNotSupported(token);
+        if (totalShares() == 0) revert NoActiveShares();
+        uint256 available = unallocatedBalance[token];
+        if (amount == 0 || amount > available) revert InsufficientUnallocated(amount, available);
+
+        unallocatedBalance[token] = available - amount;
+        _lastRecordedTotalReceipts[token] -= amount;
+        emit UnallocatedReleasedToPool(token, amount);
+        saveRPS();
+    }
+
+    function _releaseUnallocatedToken(address token) internal {
+        if (!tokenSupported(token)) revert TokenNotSupported(token);
+        if (totalShares() == 0) revert NoActiveShares();
+        saveRPS();
+        uint256 parked = unallocatedBalance[token];
+        if (parked == 0) return;
+        unallocatedBalance[token] = 0;
+        _lastRecordedTotalReceipts[token] -= parked;
+        emit UnallocatedReleasedToPool(token, parked);
+        saveRPS();
+    }
+
+    function _releaseAllUnallocated() internal {
+        if (totalShares() == 0) revert NoActiveShares();
+        saveRPS();
+        uint256 len = supportedTokens.length;
+        for (uint256 i = 0; i < len; i++) {
+            address token = supportedTokens[i];
+            uint256 parked = unallocatedBalance[token];
+            if (parked == 0) continue;
+            unallocatedBalance[token] = 0;
+            _lastRecordedTotalReceipts[token] -= parked;
+            emit UnallocatedReleasedToPool(token, parked);
+        }
+        saveRPS();
+    }
+
+    function _sweepUnallocated(address token, address recipient, uint256 amount) internal {
+        if (!tokenSupported(token)) revert TokenNotSupported(token);
+        if (recipient == address(0)) revert ZeroAddress();
+        uint256 available = unallocatedBalance[token];
+        if (amount == 0 || amount > available) revert InsufficientUnallocated(amount, available);
+
+        unallocatedBalance[token] = available - amount;
+        // Preserve _directTotalReceived = bal + totalWithdrawn invariant when sweeping parked funds out.
+        totalWithdrawn[token] += amount;
+        emit UnallocatedSwept(token, recipient, amount);
+
+        if (token == address(0)) {
+            (bool ok, ) = payable(recipient).call{value: amount}("");
+            if (!ok) revert EthTransferFailed(recipient, amount);
+        } else {
+            IERC20(token).safeTransfer(recipient, amount);
+        }
+    }
+
+    /**
+     * @notice Checkpoints a shareholder's unrecorded accrual across ALL supported tokens.
+     * @dev Must be called before modifying a shareholder's share count.
+     */
+    function saveAccrual(address shareholder) public virtual override {
+        uint256 len = supportedTokens.length;
+        for (uint256 i = 0; i < len; i++) {
+            address token = supportedTokens[i];
+            BalanceInfo storage bal = balanceInfo[shareholder][token];
+            bal.accrual += _unrecordedAllotment(shareholder, token);
+            bal.rpsAtLastShareChange = receiptsPerShare(token);
+        }
+    }
+
+    function pullFromUpstream(address token) public {
+        IFtdpSplitter upstream = upstreamSplitter;
+        if (address(upstream) == address(0)) return;
+        upstream.withdrawAll(address(this), token);
+    }
+
+    function _withdrawInternal(address shareholder, address token, address to, uint256 amount) internal {
+        if (!tokenSupported(token)) revert TokenNotSupported(token);
+        if (amount == 0) return;
+
+        IFtdpSplitter upstream = upstreamSplitter;
+        if (address(upstream) != address(0)) {
+            uint256 directBal = token == address(0)
+                ? address(this).balance
+                : IERC20(token).balanceOf(address(this));
+            if (directBal < amount) {
+                upstream.withdrawAll(address(this), token);
+            }
+        }
+
+        uint256 available = availableAllotment(shareholder, token);
+        if (amount > available) revert InsufficientAllotment(amount, available);
+
+        BalanceInfo storage bal = balanceInfo[shareholder][token];
+        bal.withdrawn += amount;
+        totalWithdrawn[token] += amount;
+
+        emit Withdrawal(shareholder, token, to, amount);
+
+        if (token == address(0)) {
+            (bool ok, ) = payable(to).call{value: amount}("");
+            if (!ok) revert EthTransferFailed(to, amount);
+        } else {
+            IERC20(token).safeTransfer(to, amount);
+        }
+    }
+
+    function withdraw(address shareholder, address token, uint256 amount) public virtual override nonReentrant {
+        if ((configOptions & CONFIG_REQUIRE_SELF_WITHDRAW) != 0 && msg.sender != shareholder) {
+            revert WithdrawProhibited();
+        }
+        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount);
+    }
+
+    function withdrawAll(address shareholder, address token) public virtual override nonReentrant returns (uint256) {
+        if ((configOptions & CONFIG_REQUIRE_SELF_WITHDRAW) != 0 && msg.sender != shareholder) {
+            revert WithdrawProhibited();
+        }
+        uint256 amount = availableAllotment(shareholder, token);
+        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount);
+        return amount;
+    }
+
+    /**
+     * @notice Emergency escape hatch allowing withdrawal of direct balances if an upstream splitter malfunctions.
+     */
+    function withdrawAllIgnoreUpstream(address shareholder, address token) external nonReentrant returns (uint256) {
+        if ((configOptions & CONFIG_REQUIRE_SELF_WITHDRAW) != 0 && msg.sender != shareholder) {
+            revert WithdrawProhibited();
+        }
+        IFtdpSplitter saved = upstreamSplitter;
+        upstreamSplitter = IFtdpSplitter(address(0));
+        uint256 amount = availableAllotment(shareholder, token);
+        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount);
+        upstreamSplitter = saved;
+        return amount;
+    }
+
+    function _recoverNonSplitToken(address token, address recipient, uint256 amount) internal {
+        if (recipient == address(0)) revert ZeroAddress();
+        if (tokenSupported(token)) revert TokenIsSupported(token);
+        if (token == address(0)) {
+            (bool ok, ) = payable(recipient).call{value: amount}("");
+            if (!ok) revert EthTransferFailed(recipient, amount);
+        } else {
+            IERC20(token).safeTransfer(recipient, amount);
+        }
+    }
+}

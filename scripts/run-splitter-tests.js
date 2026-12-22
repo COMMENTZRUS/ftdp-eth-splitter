@@ -1,10 +1,10 @@
 const assert = require("assert");
-const { parseEther, parseUnits, ZeroAddress } = require("ethers");
+const { parseEther, parseUnits, ZeroAddress, keccak256, toUtf8Bytes } = require("ethers");
 const { createTestEnv, expectRevert } = require("./lib/vm-harness");
 
 async function main() {
-  const env = await createTestEnv(6);
-  const [owner, admin, alice, bob] = env.wallets;
+  const env = await createTestEnv(8);
+  const [owner, admin, alice, bob, treasury, nextAdmin] = env.wallets;
   let passed = 0;
 
   async function runTest(name, fn) {
@@ -13,12 +13,11 @@ async function main() {
     passed++;
   }
 
-  await runTest("AdminControlledSplitter: multi-token 1e27 RPS + zero-share holding & releaseUnallocated", async () => {
+  await runTest("FtdpAdminSplitter: multi-token 1e30 RPS + activeShareholders + sweep & releaseUnallocated", async () => {
     const usdc = await env.deploy(owner, "MockERC20", ["USD Coin", "USDC", 6]);
-    const splitter = await env.deploy(owner, "AdminControlledSplitter", [ZeroAddress]);
+    const splitter = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
     await splitter.tx(owner, "init", [admin.address, [ZeroAddress, usdc.address], ZeroAddress, 0]);
 
-    // Pre-fund 1000 USDC while totalShares == 0 -> held in unallocated
     const preFund = parseUnits("1000", 6);
     await usdc.tx(owner, "mint", [splitter.address, preFund]);
     await splitter.tx(admin, "setSharesMulti", [
@@ -28,25 +27,29 @@ async function main() {
       ],
     ]);
 
+    assert.strictEqual(await splitter.call("activeShareholders"), 2n);
     assert.strictEqual(await splitter.call("availableAllotment", alice.address, usdc.address), 0n);
-    await expectRevert(splitter.tx(alice, "releaseUnallocated", []), "NotOwner", splitter.iface);
-    await splitter.tx(admin, "releaseUnallocated", []);
+    await expectRevert(splitter.tx(alice, "releaseUnallocated()", []), "NotOwner", splitter.iface);
 
-    assert.strictEqual(await splitter.call("availableAllotment", alice.address, usdc.address), parseUnits("750", 6));
-    assert.strictEqual(await splitter.call("availableAllotment", bob.address, usdc.address), parseUnits("250", 6));
+    await splitter.tx(admin, "sweepUnallocated", [usdc.address, treasury.address, parseUnits("200", 6)]);
+    assert.strictEqual(await usdc.call("balanceOf", treasury.address), parseUnits("200", 6));
+
+    await splitter.tx(admin, "releaseUnallocated(address)", [usdc.address]);
+    assert.strictEqual(await splitter.call("availableAllotment", alice.address, usdc.address), parseUnits("600", 6));
+    assert.strictEqual(await splitter.call("availableAllotment", bob.address, usdc.address), parseUnits("200", 6));
 
     await splitter.tx(alice, "withdrawAll", [alice.address, usdc.address]);
     await splitter.tx(bob, "withdrawAll", [bob.address, usdc.address]);
-    assert.strictEqual(await usdc.call("balanceOf", alice.address), parseUnits("750", 6));
-    assert.strictEqual(await usdc.call("balanceOf", bob.address), parseUnits("250", 6));
+    assert.strictEqual(await usdc.call("balanceOf", alice.address), parseUnits("600", 6));
+    assert.strictEqual(await usdc.call("balanceOf", bob.address), parseUnits("200", 6));
   });
 
-  await runTest("AutoPullSplitter: 2-tier cascading on-demand pull during withdrawAll", async () => {
+  await runTest("FtdpAdminSplitter: 2-tier cascading auto-pull during withdrawAll", async () => {
     const usdc = await env.deploy(owner, "MockERC20", ["USD Coin", "USDC", 6]);
-    const root = await env.deploy(owner, "AdminControlledSplitter", [ZeroAddress]);
+    const root = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
     await root.tx(owner, "init", [admin.address, [usdc.address], ZeroAddress, 0]);
 
-    const sub = await env.deploy(owner, "AdminControlledSplitter", [ZeroAddress]);
+    const sub = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
     await sub.tx(owner, "init", [admin.address, [usdc.address], root.address, 0]);
 
     await root.tx(admin, "setShares", [sub.address, 100]);
@@ -65,7 +68,7 @@ async function main() {
   });
 
   await runTest("ReentrancyGuard: blocks native ETH reentrancy on withdrawAll", async () => {
-    const splitter = await env.deploy(owner, "AdminControlledSplitter", [ZeroAddress]);
+    const splitter = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
     await splitter.tx(owner, "init", [admin.address, [ZeroAddress], ZeroAddress, 0]);
     const attacker = await env.deploy(owner, "ReentrantReceiver", [splitter.address]);
 
@@ -81,33 +84,43 @@ async function main() {
     assert.strictEqual(await splitter.call("availableAllotment", bob.address, ZeroAddress), parseEther("1"));
   });
 
-  await runTest("ERC20SharesSplitter: initWithAdmin enables releaseUnallocated & recoverFrozenTokens", async () => {
+  await runTest("FtdpERC20Splitter + VotesSplitterShare + FtdpSplitterFactory: CREATE2, 2-step admin & recoverNonSplitToken", async () => {
     const usdc = await env.deploy(owner, "MockERC20", ["USD Coin", "USDC", 6]);
     const bonus = await env.deploy(owner, "MockERC20", ["Bonus", "BON", 18]);
-    const splitter = await env.deploy(owner, "ERC20SharesSplitter", []);
-    const share = await env.deploy(owner, "DynamicSplitterShare", []);
+    const adminImpl = await env.deploy(owner, "FtdpAdminSplitter", [true, "FTDPDataUnion"]);
+    const ercImpl = await env.deploy(owner, "FtdpERC20Splitter", [true, "FTDPDataUnion"]);
+    const factory = await env.deploy(owner, "FtdpSplitterFactory", [adminImpl.address, ercImpl.address]);
 
-    await splitter.tx(owner, "initWithAdmin", [share.address, admin.address, [usdc.address], ZeroAddress, 0]);
-    await share.tx(owner, "init", [splitter.address, "Union Share", "USH", 0, alice.address, admin.address]);
+    const salt = keccak256(toUtf8Bytes("erc20-votes-evm-js"));
+    const predicted = await factory.call("predictERC20SplitterAddress", salt);
+    const share = await env.deploy(owner, "VotesSplitterShare", [false]);
+    await share.tx(owner, "init", [predicted, "Union Share", "USH", 0, alice.address, admin.address]);
+    await factory.tx(owner, "deployERC20Splitter", [salt, admin.address, share.address, [usdc.address], ZeroAddress, 0]);
+    const splitter = env.bind(predicted, "FtdpERC20Splitter");
 
-    await usdc.tx(owner, "mint", [splitter.address, parseUnits("400", 6)]);
-    await bonus.tx(owner, "mint", [splitter.address, parseEther("25")]);
+    await usdc.tx(owner, "mint", [predicted, parseUnits("400", 6)]);
+    await bonus.tx(owner, "mint", [predicted, parseEther("25")]);
 
     await share.tx(admin, "mint", [alice.address, parseEther("100")]);
     await share.tx(admin, "mint", [bob.address, parseEther("100")]);
 
-    await expectRevert(splitter.tx(alice, "releaseUnallocated", []), "NotOwner", splitter.iface);
-    await splitter.tx(admin, "releaseUnallocated", []);
+    await expectRevert(splitter.tx(alice, "releaseUnallocated()", []), "NotAdmin", splitter.iface);
+    await splitter.tx(admin, "releaseUnallocated()", []);
     assert.strictEqual(await splitter.call("availableAllotment", alice.address, usdc.address), parseUnits("200", 6));
     assert.strictEqual(await splitter.call("availableAllotment", bob.address, usdc.address), parseUnits("200", 6));
 
     await expectRevert(
-      splitter.tx(alice, "recoverFrozenTokens", [bonus.address, alice.address, parseEther("25")]),
-      "NotOwner",
+      splitter.tx(alice, "recoverNonSplitToken", [bonus.address, alice.address, parseEther("25")]),
+      "NotAdmin",
       splitter.iface
     );
-    await splitter.tx(admin, "recoverFrozenTokens", [bonus.address, admin.address, parseEther("25")]);
+    await splitter.tx(admin, "recoverNonSplitToken", [bonus.address, admin.address, parseEther("25")]);
     assert.strictEqual(await bonus.call("balanceOf", admin.address), parseEther("25"));
+
+    await splitter.tx(admin, "transferAdmin", [nextAdmin.address]);
+    assert.strictEqual(await splitter.call("admin"), admin.address);
+    await splitter.tx(nextAdmin, "acceptAdmin", []);
+    assert.strictEqual(await splitter.call("admin"), nextAdmin.address);
   });
 
   console.log(`\nETH Splitter Test Summary: ${passed} passed, 0 failed`);

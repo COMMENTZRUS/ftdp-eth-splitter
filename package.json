@@ -1,16 +1,28 @@
 {
   "name": "@ftdp/eth-splitter",
-  "version": "1.0.0",
-  "description": "Standalone audited Constant-Time MultiSplitter EVM smart contracts (1e27 RPS, AutoPull cascading unions, zero-share holding, ERC20/Votes shares)",
+  "version": "2.0.0",
+  "description": "Clean-room MIT Constant-Time MultiSplitter EVM smart contracts (1e30 Math.mulDiv RPS, configurable EIP-712 domain, batched activeShareholders, VotesSplitterShare, CREATE2 factory)",
   "license": "MIT",
+  "homepage": "https://fairtradedata.org",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/COMMENTZRUS/ftdp-eth-splitter.git"
+  },
   "files": [
-    "contracts/"
+    "contracts/",
+    "build/*.json",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "compile": "hardhat compile",
     "compile:solc": "node scripts/compile-solc.js",
     "test": "hardhat test",
-    "test:evm": "node scripts/compile-solc.js && node scripts/run-splitter-tests.js"
+    "test:evm": "node scripts/compile-solc.js && node scripts/run-splitter-tests.js",
+    "test:forge": "forge test -vv"
   },
   "dependencies": {
     "@openzeppelin/contracts": "^5.1.0",

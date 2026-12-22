@@ -1,8 +1,8 @@
-node_modules/
-build/
-artifacts/
-cache/
-typechain-types/
-coverage/
+node_modules
+artifacts
+cache
+build
+out
+typechain-types
 .env
 *.log

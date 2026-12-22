@@ -13,9 +13,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - uses: foundry-rs/foundry-toolchain@v1
       - name: Install dependencies
         run: npm install --no-audit --no-fund
       - name: Compile with solc-js & run pure-JS splitter suite
         run: npm run test:evm
       - name: Compile & test with Hardhat
         run: npx hardhat test
+      - name: Run Foundry test suite
+        run: forge test -vv

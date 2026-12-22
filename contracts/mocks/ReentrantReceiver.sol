@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import "../interfaces/ISplitter.sol";
+import {IFtdpSplitter} from "../IFtdpSplitter.sol";
 
-/// @notice Malicious receiver attempting native ETH reentrancy during splitter withdrawal.
 contract ReentrantReceiver {
-    ISplitter public target;
+    IFtdpSplitter public target;
     bool public attempted;
     bool public reentrancySucceeded;
 
     constructor(address target_) {
-        target = ISplitter(target_);
+        target = IFtdpSplitter(target_);
     }
 
     function attack() external {
