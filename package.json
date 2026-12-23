@@ -1,6 +1,6 @@
 {
   "name": "@ftdp/eth-splitter",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Clean-room MIT Constant-Time MultiSplitter EVM smart contracts (1e30 Math.mulDiv RPS, configurable EIP-712 domain, batched activeShareholders, VotesSplitterShare, CREATE2 factory)",
   "license": "MIT",
   "homepage": "https://fairtradedata.org",

@@ -181,39 +181,61 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         return bal + totalWithdrawn[token];
     }
 
-    function totalReceived(address token) public view virtual override returns (uint256) {
+    function _totalReceived(address token, bool ignoreUpstream) internal view returns (uint256) {
         uint256 direct = _directTotalReceived(token);
+        if (ignoreUpstream) return direct;
         IFtdpSplitter upstream = upstreamSplitter;
         if (address(upstream) == address(0)) return direct;
         return direct + upstream.availableAllotment(address(this), token);
     }
 
-    function _unaccountedTokens(address token) internal view returns (uint256) {
-        uint256 received = totalReceived(token);
+    function totalReceived(address token) public view virtual override returns (uint256) {
+        return _totalReceived(token, false);
+    }
+
+    function _unaccountedTokens(address token, bool ignoreUpstream) internal view returns (uint256) {
+        uint256 received = _totalReceived(token, ignoreUpstream);
         uint256 recorded = _lastRecordedTotalReceipts[token];
         return received > recorded ? received - recorded : 0;
     }
 
-    function receiptsPerShare(address token) public view virtual override returns (uint256) {
+    function _unaccountedTokens(address token) internal view returns (uint256) {
+        return _unaccountedTokens(token, false);
+    }
+
+    function _receiptsPerShare(address token, bool ignoreUpstream) internal view returns (uint256) {
         uint256 ts = totalShares();
         if (ts == 0) return _lastRecordedRPS[token];
-        uint256 unaccounted = _unaccountedTokens(token);
+        uint256 unaccounted = _unaccountedTokens(token, ignoreUpstream);
         if (unaccounted == 0) return _lastRecordedRPS[token];
         return _lastRecordedRPS[token] + Math.mulDiv(unaccounted, RPS_SCALE, ts);
     }
 
-    function _unrecordedAllotment(address shareholder, address token) internal view returns (uint256) {
+    function receiptsPerShare(address token) public view virtual override returns (uint256) {
+        return _receiptsPerShare(token, false);
+    }
+
+    function _unrecordedAllotment(address shareholder, address token, bool ignoreUpstream) internal view returns (uint256) {
         uint256 holderShares = shares(shareholder);
         if (holderShares == 0 || totalShares() == 0) return 0;
         BalanceInfo storage bal = balanceInfo[shareholder][token];
-        uint256 currentRPS = receiptsPerShare(token);
+        uint256 currentRPS = _receiptsPerShare(token, ignoreUpstream);
+        if (currentRPS <= bal.rpsAtLastShareChange) return 0;
         return Math.mulDiv(holderShares, currentRPS - bal.rpsAtLastShareChange, RPS_SCALE);
     }
 
-    function totalAllotment(address shareholder, address token) public view override returns (uint256) {
+    function _unrecordedAllotment(address shareholder, address token) internal view returns (uint256) {
+        return _unrecordedAllotment(shareholder, token, false);
+    }
+
+    function _totalAllotment(address shareholder, address token, bool ignoreUpstream) internal view returns (uint256) {
         if (!tokenSupported(token)) return 0;
         BalanceInfo storage bal = balanceInfo[shareholder][token];
-        return bal.accrual + _unrecordedAllotment(shareholder, token);
+        return bal.accrual + _unrecordedAllotment(shareholder, token, ignoreUpstream);
+    }
+
+    function totalAllotment(address shareholder, address token) public view override returns (uint256) {
+        return _totalAllotment(shareholder, token, false);
     }
 
     function withdrawn(address shareholder, address token) public view override returns (uint256) {
@@ -221,8 +243,14 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         return balanceInfo[shareholder][token].withdrawn;
     }
 
+    function _availableAllotment(address shareholder, address token, bool ignoreUpstream) internal view returns (uint256) {
+        uint256 tot = _totalAllotment(shareholder, token, ignoreUpstream);
+        uint256 w = withdrawn(shareholder, token);
+        return tot > w ? tot - w : 0;
+    }
+
     function availableAllotment(address shareholder, address token) public view override returns (uint256) {
-        return totalAllotment(shareholder, token) - withdrawn(shareholder, token);
+        return _availableAllotment(shareholder, token, false);
     }
 
     function _addSupportedToken(address token) internal {
@@ -344,18 +372,25 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         }
     }
 
-    /**
-     * @notice Checkpoints a shareholder's unrecorded accrual across ALL supported tokens.
-     * @dev Must be called before modifying a shareholder's share count.
-     */
-    function saveAccrual(address shareholder) public virtual override {
+    function _saveAccrual(address shareholder) internal {
         uint256 len = supportedTokens.length;
         for (uint256 i = 0; i < len; i++) {
             address token = supportedTokens[i];
             BalanceInfo storage bal = balanceInfo[shareholder][token];
-            bal.accrual += _unrecordedAllotment(shareholder, token);
-            bal.rpsAtLastShareChange = receiptsPerShare(token);
+            bal.accrual += _unrecordedAllotment(shareholder, token, false);
+            bal.rpsAtLastShareChange = _receiptsPerShare(token, false);
         }
+    }
+
+    /**
+     * @notice Pulls upstream revenue via `saveRPS()` and checkpoints a shareholder's unrecorded
+     *         accrual across ALL supported tokens so `rpsAtLastShareChange` is always backed by
+     *         realized receipts.
+     * @dev Must be called before modifying a shareholder's share count.
+     */
+    function saveAccrual(address shareholder) public virtual override {
+        saveRPS();
+        _saveAccrual(shareholder);
     }
 
     function pullFromUpstream(address token) public {
@@ -364,21 +399,29 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         upstream.withdrawAll(address(this), token);
     }
 
-    function _withdrawInternal(address shareholder, address token, address to, uint256 amount) internal {
+    function _withdrawInternal(
+        address shareholder,
+        address token,
+        address to,
+        uint256 amount,
+        bool ignoreUpstream
+    ) internal {
         if (!tokenSupported(token)) revert TokenNotSupported(token);
         if (amount == 0) return;
 
-        IFtdpSplitter upstream = upstreamSplitter;
-        if (address(upstream) != address(0)) {
-            uint256 directBal = token == address(0)
-                ? address(this).balance
-                : IERC20(token).balanceOf(address(this));
-            if (directBal < amount) {
-                upstream.withdrawAll(address(this), token);
+        if (!ignoreUpstream) {
+            IFtdpSplitter upstream = upstreamSplitter;
+            if (address(upstream) != address(0)) {
+                uint256 directBal = token == address(0)
+                    ? address(this).balance
+                    : IERC20(token).balanceOf(address(this));
+                if (directBal < amount) {
+                    upstream.withdrawAll(address(this), token);
+                }
             }
         }
 
-        uint256 available = availableAllotment(shareholder, token);
+        uint256 available = _availableAllotment(shareholder, token, ignoreUpstream);
         if (amount > available) revert InsufficientAllotment(amount, available);
 
         BalanceInfo storage bal = balanceInfo[shareholder][token];
@@ -395,34 +438,36 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         }
     }
 
+    function _withdrawInternal(address shareholder, address token, address to, uint256 amount) internal {
+        _withdrawInternal(shareholder, token, to, amount, false);
+    }
+
     function withdraw(address shareholder, address token, uint256 amount) public virtual override nonReentrant {
         if ((configOptions & CONFIG_REQUIRE_SELF_WITHDRAW) != 0 && msg.sender != shareholder) {
             revert WithdrawProhibited();
         }
-        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount);
+        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount, false);
     }
 
     function withdrawAll(address shareholder, address token) public virtual override nonReentrant returns (uint256) {
         if ((configOptions & CONFIG_REQUIRE_SELF_WITHDRAW) != 0 && msg.sender != shareholder) {
             revert WithdrawProhibited();
         }
-        uint256 amount = availableAllotment(shareholder, token);
-        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount);
+        uint256 amount = _availableAllotment(shareholder, token, false);
+        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount, false);
         return amount;
     }
 
     /**
      * @notice Emergency escape hatch allowing withdrawal of direct balances if an upstream splitter malfunctions.
+     * @dev Computes direct-only allotment via `ignoreUpstream = true` without mutating `upstreamSplitter` storage.
      */
     function withdrawAllIgnoreUpstream(address shareholder, address token) external nonReentrant returns (uint256) {
         if ((configOptions & CONFIG_REQUIRE_SELF_WITHDRAW) != 0 && msg.sender != shareholder) {
             revert WithdrawProhibited();
         }
-        IFtdpSplitter saved = upstreamSplitter;
-        upstreamSplitter = IFtdpSplitter(address(0));
-        uint256 amount = availableAllotment(shareholder, token);
-        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount);
-        upstreamSplitter = saved;
+        uint256 amount = _availableAllotment(shareholder, token, true);
+        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount, true);
         return amount;
     }
 

@@ -140,7 +140,7 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
     function _setShares(address shareholder, uint256 newShares) internal {
         if (shareholder == address(0)) revert ZeroAddress();
         saveRPS();
-        saveAccrual(shareholder);
+        _saveAccrual(shareholder);
         _applyShareDelta(shareholder, newShares);
     }
 
@@ -156,7 +156,7 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
         for (uint256 i = 0; i < len; i++) {
             address sh = updates[i].shareholder;
             if (sh == address(0)) revert ZeroAddress();
-            saveAccrual(sh);
+            _saveAccrual(sh);
         }
         for (uint256 i = 0; i < len; i++) {
             _applyShareDelta(updates[i].shareholder, updates[i].shares);

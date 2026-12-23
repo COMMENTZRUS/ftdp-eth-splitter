@@ -377,6 +377,43 @@ contract FtdpSplitterTest {
         sub.withdrawAll(bob, address(usdc));
         _eq(usdc.balanceOf(bob), 120_000_000, "bob total 120");
     }
+
+    function testM4SaveAccrualDoesNotBrickWithdrawAllIgnoreUpstream() public {
+        address[] memory tokens = new address[](1);
+        tokens[0] = address(usdc);
+
+        bytes32 rootSalt = keccak256("m4-root");
+        bytes32 subSalt = keccak256("m4-sub");
+        address rootAddr = factory.predictAdminSplitterAddress(rootSalt);
+        address subAddr = factory.predictAdminSplitterAddress(subSalt);
+
+        FtdpAdminSplitter.HolderAndShares[] memory rootShares = new FtdpAdminSplitter.HolderAndShares[](1);
+        rootShares[0] = FtdpAdminSplitter.HolderAndShares({shareholder: subAddr, shares: 10_000});
+        factory.deployAdminSplitter(rootSalt, owner, tokens, address(0), 0, rootShares);
+
+        FtdpAdminSplitter.HolderAndShares[] memory subShares = new FtdpAdminSplitter.HolderAndShares[](2);
+        subShares[0] = FtdpAdminSplitter.HolderAndShares({shareholder: alice, shares: 6000});
+        subShares[1] = FtdpAdminSplitter.HolderAndShares({shareholder: bob, shares: 4000});
+        factory.deployAdminSplitter(subSalt, owner, tokens, rootAddr, 0, subShares);
+
+        FtdpAdminSplitter sub = FtdpAdminSplitter(payable(subAddr));
+        // Upstream holds 500 USDC and sub holds 100 USDC directly
+        usdc.mint(rootAddr, 500_000_000);
+        usdc.mint(subAddr, 100_000_000);
+
+        // Anyone calls public saveAccrual(alice) while upstream holds funds:
+        // must pull upstream first via saveRPS() so withdrawAllIgnoreUpstream NEVER underflows
+        vm.prank(bob);
+        sub.saveAccrual(alice);
+
+        // Mint additional direct funds and ensure withdrawAllIgnoreUpstream succeeds with zero underflow
+        // and preserves upstreamSplitter unchanged
+        usdc.mint(subAddr, 100_000_000);
+        vm.prank(alice);
+        sub.withdrawAllIgnoreUpstream(alice, address(usdc));
+        _eq(usdc.balanceOf(alice), 420_000_000, "alice received 60% of 700 USDC");
+        require(address(sub.upstreamSplitter()) == rootAddr, "upstreamSplitter preserved");
+    }
 }
 
 library FtdpBaseErrorsSelector {

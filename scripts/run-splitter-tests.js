@@ -123,6 +123,31 @@ async function main() {
     assert.strictEqual(await splitter.call("admin"), nextAdmin.address);
   });
 
+  await runTest("M-4: public saveAccrual pulls upstream and never bricks withdrawAllIgnoreUpstream", async () => {
+    const usdc = await env.deploy(owner, "MockERC20", ["USD Coin", "USDC", 6]);
+    const root = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
+    await root.tx(owner, "init", [admin.address, [usdc.address], ZeroAddress, 0]);
+    const sub = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
+    await sub.tx(owner, "init", [admin.address, [usdc.address], root.address, 0]);
+
+    await root.tx(admin, "setShares", [sub.address, 100]);
+    await sub.tx(admin, "setSharesMulti", [
+      [
+        { shareholder: alice.address, shares: 60 },
+        { shareholder: bob.address, shares: 40 },
+      ],
+    ]);
+
+    await usdc.tx(owner, "mint", [root.address, parseUnits("500", 6)]);
+    await usdc.tx(owner, "mint", [sub.address, parseUnits("100", 6)]);
+    // Anyone calling public saveAccrual(alice) must pull upstream first via saveRPS()
+    await sub.tx(bob, "saveAccrual", [alice.address]);
+    await usdc.tx(owner, "mint", [sub.address, parseUnits("100", 6)]);
+    await sub.tx(alice, "withdrawAllIgnoreUpstream", [alice.address, usdc.address]);
+    assert.strictEqual(await usdc.call("balanceOf", alice.address), parseUnits("420", 6));
+    assert.strictEqual((await sub.call("upstreamSplitter")).toLowerCase(), root.address.toLowerCase());
+  });
+
   console.log(`\nETH Splitter Test Summary: ${passed} passed, 0 failed`);
 }
 
