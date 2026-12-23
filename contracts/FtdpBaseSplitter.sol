@@ -5,7 +5,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {Nonces} from "@openzeppelin/contracts/utils/Nonces.sol";
 import {IFtdpSplitter} from "./IFtdpSplitter.sol";
@@ -34,6 +34,12 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     /// @notice High-precision fixed-point scale (1e30) to prevent truncation on 6-decimal tokens like USDC.
     uint256 public constant RPS_SCALE = 1e30;
 
+    /// @notice Maximum number of supported tokens per splitter to bound saveRPS() gas.
+    uint256 public constant MAX_SUPPORTED_TOKENS = 32;
+
+    /// @notice Maximum upstream traversal depth checked for cycles when configuring upstreamSplitter.
+    uint256 public constant MAX_UPSTREAM_DEPTH = 16;
+
     /// @notice EIP-712 typehash for gasless beneficiary redirection.
     bytes32 public constant SET_BENEFICIARY_TYPEHASH =
         keccak256("SetBeneficiary(address user,address beneficiary,uint256 deadline,uint256 nonce)");
@@ -41,6 +47,8 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     error AlreadyInitialized();
     error NotInitialized();
     error ZeroAddress();
+    error ShortStringTooLong();
+    error TooManyTokens();
     error InvalidUpstream(address upstream);
     error TokenNotSupported(address token);
     error TokenAlreadySupported(address token);
@@ -63,6 +71,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     event Withdrawal(address indexed shareholder, address indexed token, address indexed to, uint256 amount);
     event BeneficiaryUpdated(address indexed shareholder, address indexed beneficiary);
     event UpstreamSplitterUpdated(address indexed upstreamSplitter);
+    event UpstreamPullFailed(address indexed upstream, address indexed token);
 
     struct BalanceInfo {
         uint256 accrual;
@@ -101,7 +110,11 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
             bytes(eip712Name_).length > 0 ? eip712Name_ : "FTDPDataUnion",
             bytes(eip712Version_).length > 0 ? eip712Version_ : "1"
         )
-    {}
+    {
+        if (bytes(eip712Name_).length >= 32 || bytes(eip712Version_).length >= 32) {
+            revert ShortStringTooLong();
+        }
+    }
 
     function totalShares() public view virtual override returns (uint256);
     function shares(address shareholder) public view virtual override returns (uint256);
@@ -149,7 +162,8 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     }
 
     /**
-     * @notice Gasless EIP-712 meta-transaction allowing a shareholder to redirect withdrawals.
+     * @notice Gasless EIP-712 meta-transaction allowing an EOA or ERC-1271 wallet (e.g. Safe)
+     *         to redirect withdrawals.
      */
     function setBeneficiaryMeta(
         address user,
@@ -159,6 +173,27 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         bytes32 r,
         bytes32 s
     ) external {
+        _setBeneficiaryMeta(user, beneficiary_, deadline, abi.encodePacked(r, s, v));
+    }
+
+    /**
+     * @notice Bytes-signature overload supporting arbitrary-length ERC-1271 smart-wallet signatures.
+     */
+    function setBeneficiaryMetaBytes(
+        address user,
+        address beneficiary_,
+        uint256 deadline,
+        bytes calldata signature
+    ) external {
+        _setBeneficiaryMeta(user, beneficiary_, deadline, signature);
+    }
+
+    function _setBeneficiaryMeta(
+        address user,
+        address beneficiary_,
+        uint256 deadline,
+        bytes memory signature
+    ) internal {
         if (!initialized) revert NotInitialized();
         if (user == address(0)) revert ZeroAddress();
         if (block.timestamp >= deadline) revert SignatureExpired(deadline, block.timestamp);
@@ -166,8 +201,9 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         bytes32 structHash = keccak256(
             abi.encode(SET_BENEFICIARY_TYPEHASH, user, beneficiary_, deadline, currentNonce)
         );
-        address recovered = ECDSA.recover(_hashTypedDataV4(structHash), v, r, s);
-        if (recovered != user) revert InvalidSignature();
+        if (!SignatureChecker.isValidSignatureNow(user, _hashTypedDataV4(structHash), signature)) {
+            revert InvalidSignature();
+        }
         _setBeneficiary(user, beneficiary_);
     }
 
@@ -186,7 +222,11 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         if (ignoreUpstream) return direct;
         IFtdpSplitter upstream = upstreamSplitter;
         if (address(upstream) == address(0)) return direct;
-        return direct + upstream.availableAllotment(address(this), token);
+        try upstream.availableAllotment(address(this), token) returns (uint256 pending) {
+            return direct + pending;
+        } catch {
+            return direct;
+        }
     }
 
     function totalReceived(address token) public view virtual override returns (uint256) {
@@ -256,23 +296,82 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     function _addSupportedToken(address token) internal {
         if (totalShares() != 0) revert SharesAlreadyIssued();
         if (_supportedTokensMap[token]) revert TokenAlreadySupported(token);
+        if (supportedTokens.length >= MAX_SUPPORTED_TOKENS) revert TooManyTokens();
         supportedTokens.push(token);
         _supportedTokensMap[token] = true;
         emit TokenAdded(token);
     }
 
     function _setUpstreamSplitter(address newUpstream) internal {
-        if (newUpstream == address(this)) revert InvalidUpstream(newUpstream);
+        if (newUpstream == address(0)) {
+            if (address(upstreamSplitter) != address(0)) {
+                try this.saveRPS() {} catch {}
+            }
+            upstreamSplitter = IFtdpSplitter(address(0));
+            emit UpstreamSplitterUpdated(address(0));
+            return;
+        }
+        if (newUpstream == address(this) || newUpstream.code.length == 0) {
+            revert InvalidUpstream(newUpstream);
+        }
+
+        // Prevent cycles and unbounded upstream chains.
+        address cursor = newUpstream;
+        for (uint256 hops = 0; hops < MAX_UPSTREAM_DEPTH; hops++) {
+            if (cursor == address(this)) revert InvalidUpstream(newUpstream);
+            if (cursor == address(0)) break;
+            if (hops == MAX_UPSTREAM_DEPTH - 1) revert InvalidUpstream(newUpstream);
+            (bool ok, bytes memory ret) = cursor.staticcall(abi.encodeWithSignature("upstreamSplitter()"));
+            if (!ok || ret.length != 32) break;
+            cursor = abi.decode(ret, (address));
+        }
+
         saveRPS();
         upstreamSplitter = IFtdpSplitter(newUpstream);
         emit UpstreamSplitterUpdated(newUpstream);
     }
 
+    function _pullUpstreamToken(IFtdpSplitter upstream, address token) internal {
+        try upstream.availableAllotment(address(this), token) returns (uint256 pending) {
+            if (pending > 0) {
+                try upstream.withdrawAll(address(this), token) {} catch {
+                    emit UpstreamPullFailed(address(upstream), token);
+                }
+            }
+        } catch {
+            emit UpstreamPullFailed(address(upstream), token);
+        }
+    }
+
+    function _checkpointToken(address token, uint256 ts) internal {
+        uint256 direct = _directTotalReceived(token);
+        uint256 recorded = _lastRecordedTotalReceipts[token];
+        uint256 unaccounted = direct > recorded ? direct - recorded : 0;
+        if (unaccounted == 0) return;
+
+        if (ts == 0) {
+            unallocatedBalance[token] += unaccounted;
+            _lastRecordedTotalReceipts[token] += unaccounted;
+            emit UnallocatedParked(token, unaccounted);
+            return;
+        }
+
+        uint256 deltaRPS = Math.mulDiv(unaccounted, RPS_SCALE, ts);
+        if (deltaRPS == 0) return;
+
+        uint256 accounted = Math.mulDiv(deltaRPS, ts, RPS_SCALE, Math.Rounding.Ceil);
+        if (accounted > unaccounted) accounted = unaccounted;
+        _lastRecordedTotalReceipts[token] += accounted;
+        _lastRecordedRPS[token] += deltaRPS;
+
+        emit RevenueAccounted(token, accounted, _lastRecordedRPS[token]);
+    }
+
     /**
      * @notice Pulls any pending upstream allotment and checkpoints RPS across ALL supported tokens.
-     * @dev Uses `continue` on zero unaccounted tokens, guards against `received <= recorded`, and
-     *      ceiling-accounts distributed tokens so sub-unit remainders carry forward safely without
-     *      insolvency or dust griefing.
+     * @dev Uses `continue` on zero unaccounted tokens, isolates per-token upstream pull failures via
+     *      try/catch, guards against `received <= recorded`, and ceiling-accounts distributed tokens
+     *      so sub-unit remainders carry forward safely without insolvency or dust griefing.
      */
     function saveRPS() public virtual override {
         uint256 ts = totalShares();
@@ -281,37 +380,25 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         IFtdpSplitter upstream = upstreamSplitter;
         if (address(upstream) != address(0)) {
             for (uint256 i = 0; i < len; i++) {
-                address token = supportedTokens[i];
-                if (upstream.availableAllotment(address(this), token) > 0) {
-                    upstream.withdrawAll(address(this), token);
-                }
+                _pullUpstreamToken(upstream, supportedTokens[i]);
             }
         }
 
         for (uint256 i = 0; i < len; i++) {
-            address token = supportedTokens[i];
-            uint256 direct = _directTotalReceived(token);
-            uint256 recorded = _lastRecordedTotalReceipts[token];
-            uint256 unaccounted = direct > recorded ? direct - recorded : 0;
-            if (unaccounted == 0) continue;
-
-            if (ts == 0) {
-                unallocatedBalance[token] += unaccounted;
-                _lastRecordedTotalReceipts[token] += unaccounted;
-                emit UnallocatedParked(token, unaccounted);
-                continue;
-            }
-
-            uint256 deltaRPS = Math.mulDiv(unaccounted, RPS_SCALE, ts);
-            if (deltaRPS == 0) continue;
-
-            uint256 accounted = Math.mulDiv(deltaRPS, ts, RPS_SCALE, Math.Rounding.Ceil);
-            if (accounted > unaccounted) accounted = unaccounted;
-            _lastRecordedTotalReceipts[token] += accounted;
-            _lastRecordedRPS[token] += deltaRPS;
-
-            emit RevenueAccounted(token, accounted, _lastRecordedRPS[token]);
+            _checkpointToken(supportedTokens[i], ts);
         }
+    }
+
+    /**
+     * @notice Pulls pending upstream allotment and checkpoints RPS for a single supported token.
+     */
+    function saveRPSForToken(address token) public virtual {
+        if (!tokenSupported(token)) revert TokenNotSupported(token);
+        IFtdpSplitter upstream = upstreamSplitter;
+        if (address(upstream) != address(0)) {
+            _pullUpstreamToken(upstream, token);
+        }
+        _checkpointToken(token, totalShares());
     }
 
     function _releaseUnallocatedToPool(address token, uint256 amount) internal {

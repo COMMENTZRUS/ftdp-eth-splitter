@@ -92,7 +92,7 @@ async function main() {
     const factory = await env.deploy(owner, "FtdpSplitterFactory", [adminImpl.address, ercImpl.address]);
 
     const salt = keccak256(toUtf8Bytes("erc20-votes-evm-js"));
-    const predicted = await factory.call("predictERC20SplitterAddress", salt);
+    const predicted = await factory.call("predictERC20SplitterAddress", owner.address, salt);
     const share = await env.deploy(owner, "VotesSplitterShare", [false]);
     await share.tx(owner, "init", [predicted, "Union Share", "USH", 0, alice.address, admin.address]);
     await factory.tx(owner, "deployERC20Splitter", [salt, admin.address, share.address, [usdc.address], ZeroAddress, 0]);
@@ -146,6 +146,58 @@ async function main() {
     await sub.tx(alice, "withdrawAllIgnoreUpstream", [alice.address, usdc.address]);
     assert.strictEqual(await usdc.call("balanceOf", alice.address), parseUnits("420", 6));
     assert.strictEqual((await sub.call("upstreamSplitter")).toLowerCase(), root.address.toLowerCase());
+  });
+
+  await runTest("H-1/H-2/M-2/L-13/L-14: upstream cycle & disconnect, scoped CREATE2, short EIP-712, 2-step minter & init guard", async () => {
+    const usdc = await env.deploy(owner, "MockERC20", ["USD Coin", "USDC", 6]);
+    const a = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
+    await a.tx(owner, "init", [admin.address, [usdc.address], ZeroAddress, 0]);
+    const b = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
+    await b.tx(owner, "init", [admin.address, [usdc.address], a.address, 0]);
+
+    // EOA upstream rejected, 2-node cycle A->B->A rejected, disconnect to ZeroAddress works
+    await expectRevert(a.tx(admin, "setUpstreamSplitter", [alice.address]), "InvalidUpstream", a.iface);
+    await expectRevert(a.tx(admin, "setUpstreamSplitter", [b.address]), "InvalidUpstream", a.iface);
+    await b.tx(admin, "setUpstreamSplitter", [ZeroAddress]);
+    assert.strictEqual((await b.call("upstreamSplitter")).toLowerCase(), ZeroAddress.toLowerCase());
+
+    // saveRPSForToken checkpoints a single token
+    await a.tx(admin, "setShares", [alice.address, 100]);
+    await usdc.tx(owner, "mint", [a.address, parseUnits("50", 6)]);
+    await a.tx(bob, "saveRPSForToken", [usdc.address]);
+    assert.strictEqual(await a.call("availableAllotment", alice.address, usdc.address), parseUnits("50", 6));
+
+    // EIP-712 name >= 32 bytes rejected
+    await expectRevert(
+      env.deploy(owner, "FtdpAdminSplitter", [false, "ThisEip712DomainNameIsDefinitelyTooLongForShortStrings"]),
+      "ShortStringTooLong",
+      a.iface
+    );
+
+    // Factory rejects uninitialized implementation
+    const badImpl = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
+    const goodErcImpl = await env.deploy(owner, "FtdpERC20Splitter", [true, "FTDPDataUnion"]);
+    const goodAdminImpl = await env.deploy(owner, "FtdpAdminSplitter", [true, "FTDPDataUnion"]);
+    await expectRevert(
+      env.deploy(owner, "FtdpSplitterFactory", [badImpl.address, goodErcImpl.address]),
+      "UninitializedImplementation"
+    );
+
+    // Scoped CREATE2 differs across deployers for same salt
+    const factory = await env.deploy(owner, "FtdpSplitterFactory", [goodAdminImpl.address, goodErcImpl.address]);
+    const salt = keccak256(toUtf8Bytes("shared-salt"));
+    const predOwner = await factory.call("predictAdminSplitterAddress", owner.address, salt);
+    const predAlice = await factory.call("predictAdminSplitterAddress", alice.address, salt);
+    assert.notStrictEqual(predOwner.toLowerCase(), predAlice.toLowerCase());
+
+    // 2-step minter transfer on FtdpShareToken & VotesSplitterShare
+    const share = await env.deploy(owner, "VotesSplitterShare", [false]);
+    await share.tx(owner, "init", [a.address, "Vote", "VT", 0, alice.address, admin.address]);
+    await share.tx(admin, "proposeMinter", [nextAdmin.address]);
+    assert.strictEqual((await share.call("minter")).toLowerCase(), admin.address.toLowerCase());
+    await expectRevert(share.tx(alice, "acceptMinter", []), "NotPendingMinter", share.iface);
+    await share.tx(nextAdmin, "acceptMinter", []);
+    assert.strictEqual((await share.call("minter")).toLowerCase(), nextAdmin.address.toLowerCase());
   });
 
   console.log(`\nETH Splitter Test Summary: ${passed} passed, 0 failed`);

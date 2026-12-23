@@ -107,7 +107,7 @@ describe("@ftdp/eth-splitter Hardhat Suite (Clean-Room MIT v2.0.0)", function ()
   });
 
   it("FtdpERC20Splitter + VotesSplitterShare + FtdpSplitterFactory: CREATE2, governance votes, 2-step admin & recoverNonSplitToken", async function () {
-    const [, admin, alice, bob, nextAdmin] = await ethers.getSigners();
+    const [owner, admin, alice, bob, nextAdmin] = await ethers.getSigners();
     const MockERC20 = await ethers.getContractFactory("MockERC20");
     const usdc = await MockERC20.deploy("USD Coin", "USDC", 6);
     const bonus = await MockERC20.deploy("Bonus", "BON", 18);
@@ -124,7 +124,8 @@ describe("@ftdp/eth-splitter Hardhat Suite (Clean-Room MIT v2.0.0)", function ()
     const factory = await Factory.deploy(await adminImpl.getAddress(), await ercImpl.getAddress());
 
     const salt = ethers.keccak256(ethers.toUtf8Bytes("erc20-votes-test"));
-    const predicted = await factory.predictERC20SplitterAddress(salt);
+    const predicted = await factory.predictERC20SplitterAddress(owner.address, salt);
+    expect(await factory.predictERC20SplitterAddress(alice.address, salt)).to.not.equal(predicted);
     const share = await Votes.deploy(false);
     await share.init(predicted, "Union Votes Share", "UVS", 0, alice.address, admin.address);
     await factory.deployERC20Splitter(salt, admin.address, await share.getAddress(), [usdcAddr], ZeroAddress, 0);
@@ -153,5 +154,74 @@ describe("@ftdp/eth-splitter Hardhat Suite (Clean-Room MIT v2.0.0)", function ()
     expect(await splitter.admin()).to.equal(admin.address);
     await splitter.connect(nextAdmin).acceptAdmin();
     expect(await splitter.admin()).to.equal(nextAdmin.address);
+  });
+
+  it("H-1/H-2/M-2/L-12/L-13/L-14: upstream cycle/disconnect, scoped CREATE2, short EIP-712, bytes meta-tx, 2-step minter, factory init guard", async function () {
+    const [owner, admin, alice, bob, relayer, nextMinter] = await ethers.getSigners();
+    const MockERC20 = await ethers.getContractFactory("MockERC20");
+    const usdc = await MockERC20.deploy("USD Coin", "USDC", 6);
+    const usdcAddr = await usdc.getAddress();
+
+    const AdminSplitter = await ethers.getContractFactory("FtdpAdminSplitter");
+    await expect(
+      AdminSplitter.deploy(false, "ThisEip712DomainNameIsDefinitelyTooLongForShortStrings")
+    ).to.be.revertedWithCustomError(AdminSplitter, "ShortStringTooLong");
+
+    const badImpl = await AdminSplitter.deploy(false, "FTDPDataUnion");
+    const goodAdminImpl = await AdminSplitter.deploy(true, "FTDPDataUnion");
+    const ErcImpl = await ethers.getContractFactory("FtdpERC20Splitter");
+    const goodErcImpl = await ErcImpl.deploy(true, "FTDPDataUnion");
+    const Factory = await ethers.getContractFactory("FtdpSplitterFactory");
+    await expect(
+      Factory.deploy(await badImpl.getAddress(), await goodErcImpl.getAddress())
+    ).to.be.revertedWithCustomError(Factory, "UninitializedImplementation");
+
+    const factory = await Factory.deploy(await goodAdminImpl.getAddress(), await goodErcImpl.getAddress());
+    const salt = ethers.keccak256(ethers.toUtf8Bytes("scoped-hh"));
+    expect(await factory.predictAdminSplitterAddress(owner.address, salt)).to.not.equal(
+      await factory.predictAdminSplitterAddress(alice.address, salt)
+    );
+
+    const a = await AdminSplitter.deploy(false, "FTDPDataUnion");
+    await a.init(admin.address, [usdcAddr], ZeroAddress, 0);
+    const b = await AdminSplitter.deploy(false, "FTDPDataUnion");
+    await b.init(admin.address, [usdcAddr], await a.getAddress(), 0);
+    await expect(a.connect(admin).setUpstreamSplitter(alice.address)).to.be.revertedWithCustomError(a, "InvalidUpstream");
+    await expect(a.connect(admin).setUpstreamSplitter(await b.getAddress())).to.be.revertedWithCustomError(a, "InvalidUpstream");
+    await b.connect(admin).setUpstreamSplitter(ZeroAddress);
+    expect(await b.upstreamSplitter()).to.equal(ZeroAddress);
+
+    await a.connect(admin).setShares(alice.address, 100);
+    await usdc.mint(await a.getAddress(), parseUnits("50", 6));
+    await a.connect(bob).saveRPSForToken(usdcAddr);
+    expect(await a.availableAllotment(alice.address, usdcAddr)).to.equal(parseUnits("50", 6));
+
+    // setBeneficiaryMetaBytes
+    const net = await ethers.provider.getNetwork();
+    const block = await ethers.provider.getBlock("latest");
+    const deadline = BigInt((block?.timestamp || 0) + 3600);
+    const benSig = await alice.signTypedData(
+      { name: "FTDPDataUnion", version: "1", chainId: net.chainId, verifyingContract: await a.getAddress() },
+      {
+        SetBeneficiary: [
+          { name: "user", type: "address" },
+          { name: "beneficiary", type: "address" },
+          { name: "deadline", type: "uint256" },
+          { name: "nonce", type: "uint256" },
+        ],
+      },
+      { user: alice.address, beneficiary: bob.address, deadline, nonce: await a.nonces(alice.address) }
+    );
+    await a.connect(relayer).setBeneficiaryMetaBytes(alice.address, bob.address, deadline, benSig);
+    expect(await a.beneficiaryOf(alice.address)).to.equal(bob.address);
+
+    // 2-step minter
+    const Share = await ethers.getContractFactory("VotesSplitterShare");
+    const share = await Share.deploy(false);
+    await share.init(await a.getAddress(), "Vote", "VT", 0, alice.address, admin.address);
+    await share.connect(admin).proposeMinter(nextMinter.address);
+    await expect(share.connect(alice).acceptMinter()).to.be.revertedWithCustomError(share, "NotPendingMinter");
+    await share.connect(nextMinter).acceptMinter();
+    expect(await share.minter()).to.equal(nextMinter.address);
   });
 });

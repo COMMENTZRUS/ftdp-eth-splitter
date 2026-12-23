@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {IFtdpSplitter} from "../../contracts/IFtdpSplitter.sol";
+import {FtdpBaseSplitter} from "../../contracts/FtdpBaseSplitter.sol";
 import {FtdpAdminSplitter} from "../../contracts/FtdpAdminSplitter.sol";
 import {FtdpERC20Splitter, FtdpShareToken} from "../../contracts/FtdpERC20Splitter.sol";
 import {VotesSplitterShare} from "../../contracts/VotesSplitterShare.sol";
@@ -17,6 +18,7 @@ interface Vm {
     function deal(address who, uint256 newBalance) external;
     function warp(uint256 newTimestamp) external;
     function expectRevert(bytes4 revertData) external;
+    function expectRevert(bytes calldata revertData) external;
     function expectRevert() external;
 }
 
@@ -236,7 +238,7 @@ contract FtdpSplitterTest {
 
         // Dust resistance with 1M 18-decimal shares on FtdpERC20Splitter + FtdpShareToken
         bytes32 ercSalt = keccak256("dust-1m");
-        address ercAddr = factory.predictERC20SplitterAddress(ercSalt);
+        address ercAddr = factory.predictERC20SplitterAddress(address(this), ercSalt);
         FtdpShareToken share = new FtdpShareToken(false);
         share.init(ercAddr, "Million Share", "MSH", 0, alice, owner);
         factory.deployERC20Splitter(ercSalt, owner, address(share), tokens, address(0), 0);
@@ -264,7 +266,7 @@ contract FtdpSplitterTest {
         adminImpl.init(alice, tokens, address(0), 0);
 
         bytes32 salt = keccak256("votes-dao");
-        address ercAddr = factory.predictERC20SplitterAddress(salt);
+        address ercAddr = factory.predictERC20SplitterAddress(address(this), salt);
         VotesSplitterShare votes = new VotesSplitterShare(false);
         votes.init(ercAddr, "FTDP News DAO", "FNEWS", 0, alice, owner);
         factory.deployERC20Splitter(salt, owner, address(votes), tokens, address(0), 0);
@@ -347,8 +349,8 @@ contract FtdpSplitterTest {
 
         bytes32 rootSalt = keccak256("root-pull");
         bytes32 subSalt = keccak256("sub-pull");
-        address rootAddr = factory.predictAdminSplitterAddress(rootSalt);
-        address subAddr = factory.predictAdminSplitterAddress(subSalt);
+        address rootAddr = factory.predictAdminSplitterAddress(address(this), rootSalt);
+        address subAddr = factory.predictAdminSplitterAddress(address(this), subSalt);
 
         FtdpAdminSplitter.HolderAndShares[] memory rootShares = new FtdpAdminSplitter.HolderAndShares[](2);
         rootShares[0] = FtdpAdminSplitter.HolderAndShares({shareholder: treasury, shares: 8000});
@@ -384,8 +386,8 @@ contract FtdpSplitterTest {
 
         bytes32 rootSalt = keccak256("m4-root");
         bytes32 subSalt = keccak256("m4-sub");
-        address rootAddr = factory.predictAdminSplitterAddress(rootSalt);
-        address subAddr = factory.predictAdminSplitterAddress(subSalt);
+        address rootAddr = factory.predictAdminSplitterAddress(address(this), rootSalt);
+        address subAddr = factory.predictAdminSplitterAddress(address(this), subSalt);
 
         FtdpAdminSplitter.HolderAndShares[] memory rootShares = new FtdpAdminSplitter.HolderAndShares[](1);
         rootShares[0] = FtdpAdminSplitter.HolderAndShares({shareholder: subAddr, shares: 10_000});
@@ -413,6 +415,55 @@ contract FtdpSplitterTest {
         sub.withdrawAllIgnoreUpstream(alice, address(usdc));
         _eq(usdc.balanceOf(alice), 420_000_000, "alice received 60% of 700 USDC");
         require(address(sub.upstreamSplitter()) == rootAddr, "upstreamSplitter preserved");
+    }
+
+    function testH1H2M2L13L14HardeningInvariants() public {
+        address[] memory tokens = new address[](1);
+        tokens[0] = address(usdc);
+
+        // H-2: deployer-scoped CREATE2
+        bytes32 salt = keccak256("scoped");
+        require(
+            factory.predictAdminSplitterAddress(address(this), salt) != factory.predictAdminSplitterAddress(alice, salt),
+            "CREATE2 salt must bind deployer"
+        );
+
+        // H-1: reject EOA and 2-node cycles, allow disconnecting to address(0)
+        FtdpAdminSplitter a = new FtdpAdminSplitter(false, "FTDPDataUnion");
+        a.init(owner, tokens, address(0), 0);
+        FtdpAdminSplitter b = new FtdpAdminSplitter(false, "FTDPDataUnion");
+        b.init(owner, tokens, address(a), 0);
+
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(FtdpBaseSplitter.InvalidUpstream.selector, alice));
+        a.setUpstreamSplitter(alice);
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(FtdpBaseSplitter.InvalidUpstream.selector, address(b)));
+        a.setUpstreamSplitter(address(b));
+        vm.prank(owner);
+        b.setUpstreamSplitter(address(0));
+        _eqAddr(address(b.upstreamSplitter()), address(0), "disconnected");
+
+        // M-2: reject >= 32 byte EIP-712 domain name
+        vm.expectRevert(FtdpBaseSplitter.ShortStringTooLong.selector);
+        new FtdpAdminSplitter(false, "ThisEip712DomainNameIsDefinitelyTooLongForShortStrings");
+
+        // L-14: reject uninitialized implementation
+        FtdpAdminSplitter badImpl = new FtdpAdminSplitter(false, "FTDPDataUnion");
+        vm.expectRevert(FtdpSplitterFactory.UninitializedImplementation.selector);
+        new FtdpSplitterFactory(address(badImpl), address(erc20Impl));
+
+        // L-13: 2-step minter
+        VotesSplitterShare share = new VotesSplitterShare(false);
+        share.init(address(a), "Vote", "VT", 0, alice, owner);
+        vm.prank(owner);
+        share.proposeMinter(bob);
+        vm.prank(alice);
+        vm.expectRevert(VotesSplitterShare.NotPendingMinter.selector);
+        share.acceptMinter();
+        vm.prank(bob);
+        share.acceptMinter();
+        _eqAddr(share.minter(), bob, "bob accepted minter");
     }
 }
 

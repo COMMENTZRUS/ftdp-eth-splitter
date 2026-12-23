@@ -15,6 +15,7 @@ contract FtdpSplitterFactory {
     address public immutable erc20SplitterImplementation;
 
     error ZeroImplementation();
+    error UninitializedImplementation();
 
     event AdminSplitterDeployed(
         address indexed splitter,
@@ -32,16 +33,20 @@ contract FtdpSplitterFactory {
 
     constructor(address adminImpl_, address erc20Impl_) {
         if (adminImpl_ == address(0) || erc20Impl_ == address(0)) revert ZeroImplementation();
+        if (!FtdpAdminSplitter(payable(adminImpl_)).initialized()) revert UninitializedImplementation();
+        if (!FtdpERC20Splitter(payable(erc20Impl_)).initialized()) revert UninitializedImplementation();
         adminSplitterImplementation = adminImpl_;
         erc20SplitterImplementation = erc20Impl_;
     }
 
-    function predictAdminSplitterAddress(bytes32 salt) external view returns (address) {
-        return Clones.predictDeterministicAddress(adminSplitterImplementation, salt, address(this));
+    function predictAdminSplitterAddress(address deployer, bytes32 salt) external view returns (address) {
+        bytes32 scopedSalt = keccak256(abi.encodePacked(deployer, salt));
+        return Clones.predictDeterministicAddress(adminSplitterImplementation, scopedSalt, address(this));
     }
 
-    function predictERC20SplitterAddress(bytes32 salt) external view returns (address) {
-        return Clones.predictDeterministicAddress(erc20SplitterImplementation, salt, address(this));
+    function predictERC20SplitterAddress(address deployer, bytes32 salt) external view returns (address) {
+        bytes32 scopedSalt = keccak256(abi.encodePacked(deployer, salt));
+        return Clones.predictDeterministicAddress(erc20SplitterImplementation, scopedSalt, address(this));
     }
 
     function deployAdminSplitter(
@@ -52,7 +57,8 @@ contract FtdpSplitterFactory {
         uint256 configOptions_,
         FtdpAdminSplitter.HolderAndShares[] calldata initialShares
     ) external returns (address splitterAddr) {
-        splitterAddr = Clones.cloneDeterministic(adminSplitterImplementation, salt);
+        bytes32 scopedSalt = keccak256(abi.encodePacked(msg.sender, salt));
+        splitterAddr = Clones.cloneDeterministic(adminSplitterImplementation, scopedSalt);
         FtdpAdminSplitter(payable(splitterAddr)).initWithShares(
             owner_,
             tokens,
@@ -72,7 +78,8 @@ contract FtdpSplitterFactory {
         address upstreamSplitter_,
         uint256 configOptions_
     ) external returns (address splitterAddr) {
-        splitterAddr = Clones.cloneDeterministic(erc20SplitterImplementation, salt);
+        bytes32 scopedSalt = keccak256(abi.encodePacked(msg.sender, salt));
+        splitterAddr = Clones.cloneDeterministic(erc20SplitterImplementation, scopedSalt);
         FtdpERC20Splitter(payable(splitterAddr)).init(
             admin_,
             sharesToken_,

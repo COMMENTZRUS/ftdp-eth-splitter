@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {FtdpBaseSplitter} from "./FtdpBaseSplitter.sol";
 
 /**
@@ -94,6 +94,7 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
         if (initialized) revert AlreadyInitialized();
         if (owner_ == address(0)) revert ZeroAddress();
         if (tokens.length == 0) revert NoTokensSpecified();
+        if (tokens.length > MAX_SUPPORTED_TOKENS) revert TooManyTokens();
 
         initialized = true;
         owner = owner_;
@@ -191,7 +192,8 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
     }
 
     /**
-     * @notice Relayed EIP-712 meta-transaction allowing any relayer to submit owner-signed share updates.
+     * @notice Relayed EIP-712 meta-transaction allowing any relayer to submit owner-signed
+     *         (EOA or ERC-1271 smart wallet) share updates.
      */
     function setSharesMultiMeta(
         HolderAndShares[] calldata updates,
@@ -200,6 +202,25 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
         bytes32 r,
         bytes32 s
     ) external {
+        _setSharesMultiMeta(updates, deadline, abi.encodePacked(r, s, v));
+    }
+
+    /**
+     * @notice Bytes-signature overload supporting arbitrary-length ERC-1271 smart-wallet signatures.
+     */
+    function setSharesMultiMetaBytes(
+        HolderAndShares[] calldata updates,
+        uint256 deadline,
+        bytes calldata signature
+    ) external {
+        _setSharesMultiMeta(updates, deadline, signature);
+    }
+
+    function _setSharesMultiMeta(
+        HolderAndShares[] calldata updates,
+        uint256 deadline,
+        bytes memory signature
+    ) internal {
         if (!initialized) revert NotInitialized();
         if (block.timestamp >= deadline) revert SignatureExpired(deadline, block.timestamp);
 
@@ -207,8 +228,9 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
         bytes32 structHash = keccak256(
             abi.encode(SET_SHARES_MULTI_TYPEHASH, _encodeUpdates(updates), currentNonce, deadline)
         );
-        address recovered = ECDSA.recover(_hashTypedDataV4(structHash), v, r, s);
-        if (recovered != owner) revert InvalidSignature();
+        if (!SignatureChecker.isValidSignatureNow(owner, _hashTypedDataV4(structHash), signature)) {
+            revert InvalidSignature();
+        }
 
         _setSharesMulti(updates);
     }

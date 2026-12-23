@@ -15,11 +15,14 @@ contract VotesSplitterShare is ERC20Votes {
     error AlreadyInitialized();
     error ZeroAddress();
     error NotMinter();
+    error NotPendingMinter();
 
+    event MinterTransferStarted(address indexed currentMinter, address indexed pendingMinter);
     event MinterUpdated(address indexed newMinter);
 
     IFtdpSplitter public splitter;
     address public minter;
+    address public pendingMinter;
     bool public initialized;
 
     string private _tokenName;
@@ -77,7 +80,22 @@ contract VotesSplitterShare is ERC20Votes {
     function setMinter(address newMinter) external {
         if (minter == address(0) || msg.sender != minter) revert NotMinter();
         minter = newMinter;
+        pendingMinter = address(0);
         emit MinterUpdated(newMinter);
+    }
+
+    function proposeMinter(address newMinter) external {
+        if (minter == address(0) || msg.sender != minter) revert NotMinter();
+        if (newMinter == address(0)) revert ZeroAddress();
+        pendingMinter = newMinter;
+        emit MinterTransferStarted(minter, newMinter);
+    }
+
+    function acceptMinter() external {
+        if (pendingMinter == address(0) || msg.sender != pendingMinter) revert NotPendingMinter();
+        minter = pendingMinter;
+        pendingMinter = address(0);
+        emit MinterUpdated(minter);
     }
 
     function _update(address from, address to, uint256 value) internal virtual override {
