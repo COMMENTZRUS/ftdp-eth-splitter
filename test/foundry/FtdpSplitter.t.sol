@@ -465,6 +465,65 @@ contract FtdpSplitterTest {
         share.acceptMinter();
         _eqAddr(share.minter(), bob, "bob accepted minter");
     }
+
+    function testV203H3RevertingUpstreamCannotInflateAccrualAndM5ProtectsUnallocated() public {
+        address[] memory tokens = new address[](1);
+        tokens[0] = address(usdc);
+
+        // H-3: Reverting upstream reports 1000 USDC availableAllotment() but reverts on withdrawAll()
+        RevertingMockUpstream badUpstream = new RevertingMockUpstream(1_000_000_000);
+        FtdpAdminSplitter sub = new FtdpAdminSplitter(false, "FTDPDataUnion");
+        sub.init(owner, tokens, address(badUpstream), 0);
+
+        // Park 100 USDC unallocated before shares exist (tests M-5 unallocated protection)
+        usdc.mint(address(sub), 100_000_000);
+        sub.saveRPS();
+        _eq(sub.unallocated(address(usdc)), 100_000_000, "100 USDC parked unallocated");
+
+        FtdpAdminSplitter.HolderAndShares[] memory hs = new FtdpAdminSplitter.HolderAndShares[](2);
+        hs[0] = FtdpAdminSplitter.HolderAndShares({shareholder: alice, shares: 5000});
+        hs[1] = FtdpAdminSplitter.HolderAndShares({shareholder: bob, shares: 5000});
+        vm.prank(owner);
+        sub.setSharesMulti(hs);
+
+        // Direct deposit of 200 USDC (100 Alice, 100 Bob)
+        usdc.mint(address(sub), 200_000_000);
+
+        // Calling public saveAccrual(alice) while badUpstream reports 1000 USDC MUST NOT crystallize phantom accrual
+        sub.saveAccrual(alice);
+        vm.prank(alice);
+        uint256 paidAlice = sub.withdrawAllIgnoreUpstream(alice, address(usdc));
+        _eq(paidAlice, 100_000_000, "alice gets ONLY her 100 USDC direct share");
+        _eq(usdc.balanceOf(alice), 100_000_000, "alice balance 100 USDC");
+
+        // Bob's 100 USDC direct share and 100 USDC unallocated remain completely intact!
+        vm.prank(bob);
+        uint256 paidBob = sub.withdrawAllIgnoreUpstream(bob, address(usdc));
+        _eq(paidBob, 100_000_000, "bob gets full 100 USDC direct share");
+        _eq(sub.unallocated(address(usdc)), 100_000_000, "unallocated untouched");
+        _eq(usdc.balanceOf(address(sub)), 100_000_000, "exact parked balance remains");
+
+        // Low #8: setBeneficiary(address(sub)) reverts with InvalidBeneficiary
+        vm.prank(alice);
+        vm.expectRevert(FtdpBaseSplitter.InvalidBeneficiary.selector);
+        sub.setBeneficiary(address(sub));
+    }
+}
+
+contract RevertingMockUpstream {
+    uint256 public fakePending;
+
+    constructor(uint256 fakePending_) {
+        fakePending = fakePending_;
+    }
+
+    function availableAllotment(address, address) external view returns (uint256) {
+        return fakePending;
+    }
+
+    function withdrawAll(address, address) external pure returns (uint256) {
+        revert("upstream broken");
+    }
 }
 
 library FtdpBaseErrorsSelector {

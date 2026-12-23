@@ -50,6 +50,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     error ShortStringTooLong();
     error TooManyTokens();
     error InvalidUpstream(address upstream);
+    error InvalidBeneficiary();
     error TokenNotSupported(address token);
     error TokenAlreadySupported(address token);
     error SharesAlreadyIssued();
@@ -208,6 +209,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     }
 
     function _setBeneficiary(address user, address newBeneficiary) internal {
+        if (newBeneficiary == address(this)) revert InvalidBeneficiary();
         _beneficiaries[user] = newBeneficiary;
         emit BeneficiaryUpdated(user, newBeneficiary == address(0) ? user : newBeneficiary);
     }
@@ -464,8 +466,10 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         for (uint256 i = 0; i < len; i++) {
             address token = supportedTokens[i];
             BalanceInfo storage bal = balanceInfo[shareholder][token];
-            bal.accrual += _unrecordedAllotment(shareholder, token, false);
-            bal.rpsAtLastShareChange = _receiptsPerShare(token, false);
+            // Strictly checkpoint realized direct receipts already pulled by saveRPS()
+            // so a reverting or under-transferring upstream can never crystallize phantom accruals.
+            bal.accrual += _unrecordedAllotment(shareholder, token, true);
+            bal.rpsAtLastShareChange = _receiptsPerShare(token, true);
         }
     }
 
@@ -502,7 +506,8 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
                 uint256 directBal = token == address(0)
                     ? address(this).balance
                     : IERC20(token).balanceOf(address(this));
-                if (directBal < amount) {
+                uint256 directAvail = _availableAllotment(shareholder, token, true);
+                if (directBal < amount + unallocatedBalance[token] || amount > directAvail) {
                     upstream.withdrawAll(address(this), token);
                 }
             }
@@ -554,6 +559,14 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
             revert WithdrawProhibited();
         }
         uint256 amount = _availableAllotment(shareholder, token, true);
+        uint256 directBal = token == address(0)
+            ? address(this).balance
+            : IERC20(token).balanceOf(address(this));
+        uint256 parked = unallocatedBalance[token];
+        uint256 spendable = directBal > parked ? directBal - parked : 0;
+        if (amount > spendable) {
+            amount = spendable;
+        }
         _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount, true);
         return amount;
     }
