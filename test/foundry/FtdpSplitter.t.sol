@@ -508,6 +508,70 @@ contract FtdpSplitterTest {
         vm.expectRevert(FtdpBaseSplitter.InvalidBeneficiary.selector);
         sub.setBeneficiary(address(sub));
     }
+
+    function testV204UnderTransferringUpstreamGasCapAndRenounceOnlySetMinter() public {
+        MockERC20 token2 = new MockERC20("Token Two", "TK2", 6);
+        address[] memory tokens = new address[](2);
+        tokens[0] = address(usdc);
+        tokens[1] = address(token2);
+
+        // (a) Under-transferring upstream reports 1000 USDC pending, delivers only 100 USDC
+        UnderTransferringMockUpstream shortUpstream = new UnderTransferringMockUpstream(address(usdc), 1_000_000_000, 100_000_000);
+        FtdpAdminSplitter sub = new FtdpAdminSplitter(false, "FTDPDataUnion");
+        sub.init(owner, tokens, address(shortUpstream), 0);
+
+        FtdpAdminSplitter.HolderAndShares[] memory hs = new FtdpAdminSplitter.HolderAndShares[](2);
+        hs[0] = FtdpAdminSplitter.HolderAndShares({shareholder: alice, shares: 5000});
+        hs[1] = FtdpAdminSplitter.HolderAndShares({shareholder: bob, shares: 5000});
+        vm.prank(owner);
+        sub.setSharesMulti(hs);
+
+        // Direct 200 USDC (100 Alice, 100 Bob)
+        usdc.mint(address(sub), 200_000_000);
+
+        // Alice calling withdraw(alice, usdc, 600) MUST revert because realized share is 150 (100 direct + 50 delivered)
+        vm.prank(alice);
+        vm.expectRevert();
+        sub.withdraw(alice, address(usdc), 600_000_000);
+
+        // Alice calling withdrawAll receives ONLY 150 USDC, leaving Bob's full 150 USDC intact!
+        vm.prank(alice);
+        uint256 paidAlice = sub.withdrawAll(alice, address(usdc));
+        _eq(paidAlice, 150_000_000, "alice gets realized 150 USDC only");
+        _eq(usdc.balanceOf(address(sub)), 150_000_000, "bob's 150 USDC remains intact");
+
+        // (b) Gas-burning upstream on token0 cannot block disconnect or starve token1 checkpoint
+        GasBurningMockUpstream burner = new GasBurningMockUpstream(address(usdc));
+        FtdpAdminSplitter sub2 = new FtdpAdminSplitter(false, "FTDPDataUnion");
+        sub2.init(owner, tokens, address(burner), 0);
+        vm.prank(owner);
+        sub2.setSharesMulti(hs);
+        token2.mint(address(sub2), 100_000_000);
+        sub2.saveRPS{gas: 1_000_000}();
+        _eq(sub2.availableAllotment(alice, address(token2)), 50_000_000, "token2 still checkpointed despite burner");
+        vm.prank(owner);
+        sub2.setUpstreamSplitter{gas: 1_000_000}(address(0));
+        _eqAddr(address(sub2.upstreamSplitter()), address(0), "disconnect succeeds despite burner");
+
+        // (c) setMinter(nonZero) reverts UseProposeMinter while setMinter(address(0)) renounces
+        FtdpShareToken share = new FtdpShareToken(false);
+        share.init(address(sub), "Share", "SH", 0, alice, owner);
+        vm.prank(owner);
+        vm.expectRevert(FtdpShareToken.UseProposeMinter.selector);
+        share.setMinter(bob);
+        vm.prank(owner);
+        share.setMinter(address(0));
+        _eqAddr(share.minter(), address(0), "renounced minter");
+
+        VotesSplitterShare vshare = new VotesSplitterShare(false);
+        vshare.init(address(sub), "VShare", "VS", 0, alice, owner);
+        vm.prank(owner);
+        vm.expectRevert(VotesSplitterShare.UseProposeMinter.selector);
+        vshare.setMinter(bob);
+        vm.prank(owner);
+        vshare.setMinter(address(0));
+        _eqAddr(vshare.minter(), address(0), "renounced votes minter");
+    }
 }
 
 contract RevertingMockUpstream {
@@ -523,6 +587,51 @@ contract RevertingMockUpstream {
 
     function withdrawAll(address, address) external pure returns (uint256) {
         revert("upstream broken");
+    }
+}
+
+contract UnderTransferringMockUpstream {
+    address public token;
+    uint256 public fakePending;
+    uint256 public deliverAmount;
+    bool public delivered;
+
+    constructor(address token_, uint256 fakePending_, uint256 deliverAmount_) {
+        token = token_;
+        fakePending = fakePending_;
+        deliverAmount = deliverAmount_;
+    }
+
+    function availableAllotment(address, address t) external view returns (uint256) {
+        return t == token ? fakePending : 0;
+    }
+
+    function withdrawAll(address to, address t) external returns (uint256) {
+        if (t == token && !delivered) {
+            delivered = true;
+            MockERC20(token).mint(to, deliverAmount);
+            return deliverAmount;
+        }
+        return 0;
+    }
+}
+
+contract GasBurningMockUpstream {
+    address public badToken;
+
+    constructor(address badToken_) {
+        badToken = badToken_;
+    }
+
+    function availableAllotment(address, address t) external view returns (uint256) {
+        return t == badToken ? 1 : 0;
+    }
+
+    function withdrawAll(address, address t) external view returns (uint256) {
+        if (t == badToken) {
+            while (true) {}
+        }
+        return 0;
     }
 }
 

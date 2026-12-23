@@ -215,13 +215,19 @@ describe("@ftdp/eth-splitter Hardhat Suite (Clean-Room MIT v2.0.0)", function ()
     await a.connect(relayer).setBeneficiaryMetaBytes(alice.address, bob.address, deadline, benSig);
     expect(await a.beneficiaryOf(alice.address)).to.equal(bob.address);
 
-    // 2-step minter
+    // 2-step minter (setMinter(nonZero) rejected; only address(0) renouncement allowed)
     const Share = await ethers.getContractFactory("VotesSplitterShare");
     const share = await Share.deploy(false);
     await share.init(await a.getAddress(), "Vote", "VT", 0, alice.address, admin.address);
+    await expect(share.connect(admin).setMinter(nextMinter.address)).to.be.revertedWithCustomError(
+      share,
+      "UseProposeMinter"
+    );
     await share.connect(admin).proposeMinter(nextMinter.address);
     await expect(share.connect(alice).acceptMinter()).to.be.revertedWithCustomError(share, "NotPendingMinter");
     await share.connect(nextMinter).acceptMinter();
     expect(await share.minter()).to.equal(nextMinter.address);
+    await share.connect(nextMinter).setMinter(ZeroAddress);
+    expect(await share.minter()).to.equal(ZeroAddress);
   });
 });

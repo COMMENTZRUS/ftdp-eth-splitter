@@ -40,6 +40,9 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     /// @notice Maximum upstream traversal depth checked for cycles when configuring upstreamSplitter.
     uint256 public constant MAX_UPSTREAM_DEPTH = 16;
 
+    /// @notice Gas stipend cap for cycle-check staticcalls against candidate upstream splitters.
+    uint256 public constant UPSTREAM_STATICCALL_GAS = 50_000;
+
     /// @notice EIP-712 typehash for gasless beneficiary redirection.
     bytes32 public constant SET_BENEFICIARY_TYPEHASH =
         keccak256("SetBeneficiary(address user,address beneficiary,uint256 deadline,uint256 nonce)");
@@ -307,7 +310,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     function _setUpstreamSplitter(address newUpstream) internal {
         if (newUpstream == address(0)) {
             if (address(upstreamSplitter) != address(0)) {
-                try this.saveRPS() {} catch {}
+                try this.saveRPS{gas: gasleft() / 2}() {} catch {}
             }
             upstreamSplitter = IFtdpSplitter(address(0));
             emit UpstreamSplitterUpdated(address(0));
@@ -323,7 +326,8 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
             if (cursor == address(this)) revert InvalidUpstream(newUpstream);
             if (cursor == address(0)) break;
             if (hops == MAX_UPSTREAM_DEPTH - 1) revert InvalidUpstream(newUpstream);
-            (bool ok, bytes memory ret) = cursor.staticcall(abi.encodeWithSignature("upstreamSplitter()"));
+            (bool ok, bytes memory ret) =
+                cursor.staticcall{gas: UPSTREAM_STATICCALL_GAS}(abi.encodeWithSignature("upstreamSplitter()"));
             if (!ok || ret.length != 32) break;
             cursor = abi.decode(ret, (address));
         }
@@ -334,9 +338,9 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     }
 
     function _pullUpstreamToken(IFtdpSplitter upstream, address token) internal {
-        try upstream.availableAllotment(address(this), token) returns (uint256 pending) {
+        try upstream.availableAllotment{gas: gasleft() / 2}(address(this), token) returns (uint256 pending) {
             if (pending > 0) {
-                try upstream.withdrawAll(address(this), token) {} catch {
+                try upstream.withdrawAll{gas: gasleft() / 2}(address(this), token) {} catch {
                     emit UpstreamPullFailed(address(upstream), token);
                 }
             }
@@ -513,8 +517,14 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
             }
         }
 
-        uint256 available = _availableAllotment(shareholder, token, ignoreUpstream);
-        if (amount > available) revert InsufficientAllotment(amount, available);
+        uint256 available = _availableAllotment(shareholder, token, true);
+        uint256 directBalAfter = token == address(0)
+            ? address(this).balance
+            : IERC20(token).balanceOf(address(this));
+        uint256 parked = unallocatedBalance[token];
+        uint256 spendable = directBalAfter > parked ? directBalAfter - parked : 0;
+        uint256 effectiveAvail = available < spendable ? available : spendable;
+        if (amount > effectiveAvail) revert InsufficientAllotment(amount, effectiveAvail);
 
         BalanceInfo storage bal = balanceInfo[shareholder][token];
         bal.withdrawn += amount;
@@ -545,8 +555,14 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         if ((configOptions & CONFIG_REQUIRE_SELF_WITHDRAW) != 0 && msg.sender != shareholder) {
             revert WithdrawProhibited();
         }
-        uint256 amount = _availableAllotment(shareholder, token, false);
-        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount, false);
+        IFtdpSplitter upstream = upstreamSplitter;
+        if (address(upstream) != address(0)) {
+            if (upstream.availableAllotment(address(this), token) > 0) {
+                upstream.withdrawAll(address(this), token);
+            }
+        }
+        uint256 amount = _availableAllotment(shareholder, token, true);
+        _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount, true);
         return amount;
     }
 

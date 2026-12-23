@@ -120,6 +120,7 @@ contract FtdpShareToken is ERC20Permit {
     error ZeroAddress();
     error NotMinter();
     error NotPendingMinter();
+    error UseProposeMinter();
 
     event MinterTransferStarted(address indexed currentMinter, address indexed pendingMinter);
     event MinterUpdated(address indexed newMinter);
@@ -132,6 +133,10 @@ contract FtdpShareToken is ERC20Permit {
     string private _tokenName;
     string private _tokenSymbol;
 
+    /**
+     * @dev EIP-2612 permit domain is statically initialized to `"FTDPUnionShare"` (version `"1"`)
+     *      for clone compatibility and exposed dynamically via `eip712Domain()`.
+     */
     constructor(bool lockImplementation)
         ERC20("FTDP Union Share", "FTDU")
         ERC20Permit("FTDPUnionShare")
@@ -183,9 +188,10 @@ contract FtdpShareToken is ERC20Permit {
 
     function setMinter(address newMinter) external {
         if (minter == address(0) || msg.sender != minter) revert NotMinter();
-        minter = newMinter;
+        if (newMinter != address(0)) revert UseProposeMinter();
+        minter = address(0);
         pendingMinter = address(0);
-        emit MinterUpdated(newMinter);
+        emit MinterUpdated(address(0));
     }
 
     function proposeMinter(address newMinter) external {
