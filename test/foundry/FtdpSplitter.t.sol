@@ -516,7 +516,7 @@ contract FtdpSplitterTest {
         tokens[1] = address(token2);
 
         // (a) Under-transferring upstream reports 1000 USDC pending, delivers only 100 USDC
-        UnderTransferringMockUpstream shortUpstream = new UnderTransferringMockUpstream(address(usdc), 1_000_000_000, 100_000_000);
+        UnderTransferringMockUpstream shortUpstream = new UnderTransferringMockUpstream(address(usdc), 0, 100_000_000);
         FtdpAdminSplitter sub = new FtdpAdminSplitter(false, "FTDPDataUnion");
         sub.init(owner, tokens, address(shortUpstream), 0);
 
@@ -525,6 +525,9 @@ contract FtdpSplitterTest {
         hs[1] = FtdpAdminSplitter.HolderAndShares({shareholder: bob, shares: 5000});
         vm.prank(owner);
         sub.setSharesMulti(hs);
+
+        // Now upstream claims 1000 USDC pending, but will only transfer 100 USDC on withdrawAll
+        shortUpstream.setFakePending(1_000_000_000);
 
         // Direct 200 USDC (100 Alice, 100 Bob)
         usdc.mint(address(sub), 200_000_000);
@@ -600,6 +603,10 @@ contract UnderTransferringMockUpstream {
         token = token_;
         fakePending = fakePending_;
         deliverAmount = deliverAmount_;
+    }
+
+    function setFakePending(uint256 fakePending_) external {
+        fakePending = fakePending_;
     }
 
     function availableAllotment(address, address t) external view returns (uint256) {
