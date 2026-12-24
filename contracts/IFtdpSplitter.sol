@@ -23,6 +23,7 @@ interface IFtdpSplitter {
 
     function saveRPS() external;
     function saveAccrual(address shareholder) external;
+    function saveAccrualOnly(address shareholder) external;
     function withdraw(address shareholder, address token, uint256 amount) external;
     function withdrawAll(address shareholder, address token) external returns (uint256);
 }

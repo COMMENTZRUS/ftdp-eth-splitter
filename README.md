@@ -1,4 +1,4 @@
-# `@ftdp/eth-splitter` v2.0.0
+# `@ftdp/eth-splitter` v2.0.5
 
 Clean-room MIT Constant-Time MultiSplitter EVM smart contracts for the [Fair Trade Data Protocol (FTDP)](https://fairtradedata.org), Comment Protocol, Panorama, and Streamy.
 

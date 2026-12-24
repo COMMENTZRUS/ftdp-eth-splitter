@@ -17,6 +17,7 @@ contract VotesSplitterShare is ERC20Votes {
     error NotMinter();
     error NotPendingMinter();
     error UseProposeMinter();
+    error TransferToSplitter();
 
     event MinterTransferStarted(address indexed currentMinter, address indexed pendingMinter);
     event MinterUpdated(address indexed newMinter);
@@ -73,6 +74,11 @@ contract VotesSplitterShare is ERC20Votes {
         }
     }
 
+    /**
+     * @notice Mints new voting share tokens (only callable by `minter`).
+     * @dev Governance warning: retaining an EOA `minter` allows minting voting power prior to a
+     *      proposal snapshot. Renounce via `setMinter(address(0))` or transfer to a timelocked DAO.
+     */
     function mint(address to, uint256 amount) external {
         if (minter == address(0) || msg.sender != minter) revert NotMinter();
         _mint(to, amount);
@@ -105,14 +111,13 @@ contract VotesSplitterShare is ERC20Votes {
     }
 
     function _update(address from, address to, uint256 value) internal virtual override {
-        if (from == address(0) || to == address(0)) {
-            splitter.saveRPS();
-        }
+        if (to == address(splitter)) revert TransferToSplitter();
+        splitter.saveRPS();
         if (from != address(0)) {
-            splitter.saveAccrual(from);
+            splitter.saveAccrualOnly(from);
         }
-        if (to != address(0)) {
-            splitter.saveAccrual(to);
+        if (to != address(0) && to != from) {
+            splitter.saveAccrualOnly(to);
         }
         super._update(from, to, value);
     }

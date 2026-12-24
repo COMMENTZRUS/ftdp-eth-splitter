@@ -17,6 +17,7 @@ contract FtdpERC20Splitter is FtdpBaseSplitter {
     error NotPendingAdmin();
 
     event AdminTransferStarted(address indexed previousAdmin, address indexed newAdmin);
+    event AdminTransferCancelled(address indexed currentAdmin, address indexed cancelledPendingAdmin);
     event AdminTransferred(address indexed previousAdmin, address indexed newAdmin);
 
     address public admin;
@@ -36,6 +37,11 @@ contract FtdpERC20Splitter is FtdpBaseSplitter {
         }
     }
 
+    /**
+     * @notice Initializes a standalone or EIP-1167 clone `FtdpERC20Splitter`.
+     * @dev Only non-reverting ERC-20 tokens without pre-debit transfer hooks may be included in `tokens`.
+     *      There is no token-removal path; a token whose `balanceOf` reverts permanently halts accounting.
+     */
     function init(
         address admin_,
         address sharesToken_,
@@ -101,6 +107,12 @@ contract FtdpERC20Splitter is FtdpBaseSplitter {
         emit AdminTransferStarted(admin, newAdmin);
     }
 
+    function cancelAdminTransfer() external onlyAdmin {
+        address cancelled = pendingAdmin;
+        pendingAdmin = address(0);
+        emit AdminTransferCancelled(admin, cancelled);
+    }
+
     function acceptAdmin() external {
         if (msg.sender != pendingAdmin) revert NotPendingAdmin();
         address prev = admin;
@@ -121,6 +133,7 @@ contract FtdpShareToken is ERC20Permit {
     error NotMinter();
     error NotPendingMinter();
     error UseProposeMinter();
+    error TransferToSplitter();
 
     event MinterTransferStarted(address indexed currentMinter, address indexed pendingMinter);
     event MinterUpdated(address indexed newMinter);
@@ -154,6 +167,9 @@ contract FtdpShareToken is ERC20Permit {
         return bytes(_tokenSymbol).length > 0 ? _tokenSymbol : "FTDU";
     }
 
+    /**
+     * @notice Initializes a clone or standalone `FtdpShareToken`.
+     */
     function init(
         address splitter_,
         string calldata name_,
@@ -177,6 +193,11 @@ contract FtdpShareToken is ERC20Permit {
         }
     }
 
+    /**
+     * @notice Mints new share tokens (only callable by `minter`).
+     * @dev Governance warning: retaining an EOA `minter` allows unilateral share dilution.
+     *      Renounce via `setMinter(address(0))` or assign `minter` to a timelocked governance contract.
+     */
     function mint(address to, uint256 amount) external {
         if (minter == address(0) || msg.sender != minter) revert NotMinter();
         _mint(to, amount);
@@ -209,14 +230,13 @@ contract FtdpShareToken is ERC20Permit {
     }
 
     function _update(address from, address to, uint256 value) internal virtual override {
-        if (from == address(0) || to == address(0)) {
-            splitter.saveRPS();
-        }
+        if (to == address(splitter)) revert TransferToSplitter();
+        splitter.saveRPS();
         if (from != address(0)) {
-            splitter.saveAccrual(from);
+            splitter.saveAccrualOnly(from);
         }
-        if (to != address(0)) {
-            splitter.saveAccrual(to);
+        if (to != address(0) && to != from) {
+            splitter.saveAccrualOnly(to);
         }
         super._update(from, to, value);
     }

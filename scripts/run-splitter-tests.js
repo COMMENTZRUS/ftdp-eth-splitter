@@ -200,6 +200,120 @@ async function main() {
     assert.strictEqual((await share.call("minter")).toLowerCase(), nextAdmin.address.toLowerCase());
   });
 
+  await runTest("Audit Dec-24 (M3/M4/L1/L2/L3/L7/I4): pre-debit reentrancy, single-pass saveAccrualOnly, spendable clamp, cycle checks, self-guards & cancel transfer", async () => {
+    // M3: Pre-debit hook ERC-20 attempting reentrant saveRPS() during withdrawAll() MUST be blocked
+    const hookTok = await env.deploy(owner, "MockPreDebitHookERC20", []);
+    const hookSplitter = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
+    await hookSplitter.tx(owner, "init", [admin.address, [hookTok.address], ZeroAddress, 0]);
+    await hookSplitter.tx(admin, "setSharesMulti", [
+      [
+        { shareholder: alice.address, shares: 50 },
+        { shareholder: bob.address, shares: 50 },
+      ],
+    ]);
+    await hookTok.tx(owner, "mint", [hookSplitter.address, parseEther("100")]);
+    await hookTok.tx(owner, "setHookTarget", [hookSplitter.address]);
+    await hookSplitter.tx(alice, "withdrawAll", [alice.address, hookTok.address]);
+    assert.strictEqual(await hookTok.call("attempted"), true);
+    assert.strictEqual(await hookTok.call("reentrancyBlocked"), true);
+    // Solvency preserved: bob receives exact remaining 50 tokens without inflated RPS
+    assert.strictEqual(await hookSplitter.call("availableAllotment", bob.address, hookTok.address), parseEther("50"));
+    await hookSplitter.tx(bob, "withdrawAll", [bob.address, hookTok.address]);
+    assert.strictEqual(await hookTok.call("balanceOf", bob.address), parseEther("50"));
+
+    // L1: withdrawAll() clamps to spendable after negative rebase instead of reverting
+    const reb = await env.deploy(owner, "MockRebasingERC20", []);
+    const rebSplitter = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
+    await rebSplitter.tx(owner, "init", [admin.address, [reb.address], ZeroAddress, 0]);
+    await rebSplitter.tx(admin, "setShares", [alice.address, 100]);
+    await reb.tx(owner, "mint", [rebSplitter.address, parseEther("100")]);
+    await rebSplitter.tx(owner, "saveRPS", []);
+    await reb.tx(owner, "slash", [rebSplitter.address, parseEther("30")]); // 70 left vs 100 allotment
+    await rebSplitter.tx(alice, "withdrawAll", [alice.address, reb.address]);
+    assert.strictEqual(await reb.call("balanceOf", alice.address), parseEther("70"));
+
+    // L2: upstreamSplitter() returning revert data, dirty upper bits, or short bytes MUST revert InvalidUpstream
+    const badRev = await env.deploy(owner, "MockBadCycleUpstream", [0]);
+    const badDirty = await env.deploy(owner, "MockBadCycleUpstream", [1]);
+    const badShort = await env.deploy(owner, "MockBadCycleUpstream", [2]);
+    await expectRevert(rebSplitter.tx(admin, "setUpstreamSplitter", [badRev.address]), "InvalidUpstream", rebSplitter.iface);
+    await expectRevert(rebSplitter.tx(admin, "setUpstreamSplitter", [badDirty.address]), "InvalidUpstream", rebSplitter.iface);
+    await expectRevert(rebSplitter.tx(admin, "setUpstreamSplitter", [badShort.address]), "InvalidUpstream", rebSplitter.iface);
+
+    // L3: FtdpAdminSplitter rejects shareholder == address(this)
+    await expectRevert(
+      rebSplitter.tx(admin, "setShares", [rebSplitter.address, 10]),
+      "InvalidShareholder",
+      rebSplitter.iface
+    );
+    await expectRevert(
+      rebSplitter.tx(admin, "setSharesMulti", [[{ shareholder: rebSplitter.address, shares: 10 }]]),
+      "InvalidShareholder",
+      rebSplitter.iface
+    );
+
+    // I4: setBeneficiary on uninitialized splitter reverts NotInitialized
+    const uninit = await env.deploy(owner, "FtdpAdminSplitter", [false, "FTDPDataUnion"]);
+    await expectRevert(uninit.tx(alice, "setBeneficiary", [bob.address]), "NotInitialized", uninit.iface);
+
+    // L7: cancelOwnershipTransfer clears pendingOwner
+    await rebSplitter.tx(admin, "transferOwnership", [nextAdmin.address]);
+    assert.strictEqual((await rebSplitter.call("pendingOwner")).toLowerCase(), nextAdmin.address.toLowerCase());
+    await rebSplitter.tx(admin, "cancelOwnershipTransfer", []);
+    assert.strictEqual((await rebSplitter.call("pendingOwner")).toLowerCase(), ZeroAddress.toLowerCase());
+    await expectRevert(rebSplitter.tx(nextAdmin, "acceptOwnership", []), "NotPendingOwner", rebSplitter.iface);
+
+    // M4 + L3 + L7 on FtdpERC20Splitter & FtdpShareToken & VotesSplitterShare
+    const usdc = await env.deploy(owner, "MockERC20", ["USD Coin", "USDC", 6]);
+    const ercSplitter = await env.deploy(owner, "FtdpERC20Splitter", [false, "FTDPDataUnion"]);
+    const shareTok = await env.deploy(owner, "FtdpShareToken", [false]);
+    await shareTok.tx(owner, "init", [ercSplitter.address, "Share", "SH", 0, alice.address, admin.address]);
+    await ercSplitter.tx(owner, "init", [admin.address, shareTok.address, [usdc.address], ZeroAddress, 0]);
+    await shareTok.tx(admin, "mint", [alice.address, parseEther("100")]);
+
+    // Transfer & mint to address(splitter) revert TransferToSplitter
+    await expectRevert(
+      shareTok.tx(alice, "transfer", [ercSplitter.address, parseEther("1")]),
+      "TransferToSplitter",
+      shareTok.iface
+    );
+    await expectRevert(
+      shareTok.tx(admin, "mint", [ercSplitter.address, parseEther("1")]),
+      "TransferToSplitter",
+      shareTok.iface
+    );
+
+    // Single-pass saveAccrualOnly checkpoints direct funds and transfer works cleanly
+    await usdc.tx(owner, "mint", [ercSplitter.address, parseUnits("100", 6)]);
+    await shareTok.tx(alice, "transfer", [bob.address, parseEther("50")]);
+    assert.strictEqual(await ercSplitter.call("availableAllotment", alice.address, usdc.address), parseUnits("100", 6));
+    assert.strictEqual(await ercSplitter.call("availableAllotment", bob.address, usdc.address), 0n);
+
+    // Direct saveAccrualOnly checkpoints new direct revenue without upstream pull
+    await usdc.tx(owner, "mint", [ercSplitter.address, parseUnits("200", 6)]);
+    await ercSplitter.tx(alice, "saveAccrualOnly", [alice.address]);
+    assert.strictEqual(await ercSplitter.call("availableAllotment", alice.address, usdc.address), parseUnits("200", 6));
+    assert.strictEqual(await ercSplitter.call("availableAllotment", bob.address, usdc.address), parseUnits("100", 6));
+
+    // cancelAdminTransfer clears pendingAdmin
+    await ercSplitter.tx(admin, "transferAdmin", [nextAdmin.address]);
+    await ercSplitter.tx(admin, "cancelAdminTransfer", []);
+    assert.strictEqual((await ercSplitter.call("pendingAdmin")).toLowerCase(), ZeroAddress.toLowerCase());
+    await expectRevert(ercSplitter.tx(nextAdmin, "acceptAdmin", []), "NotPendingAdmin", ercSplitter.iface);
+
+    // VotesSplitterShare rejects mint/transfer to address(splitter)
+    const vSplitter = await env.deploy(owner, "FtdpERC20Splitter", [false, "FTDPDataUnion"]);
+    const vShare = await env.deploy(owner, "VotesSplitterShare", [false]);
+    await vShare.tx(owner, "init", [vSplitter.address, "VShare", "VS", 0, alice.address, admin.address]);
+    await vSplitter.tx(owner, "init", [admin.address, vShare.address, [usdc.address], ZeroAddress, 0]);
+    await vShare.tx(admin, "mint", [alice.address, parseEther("10")]);
+    await expectRevert(
+      vShare.tx(alice, "transfer", [vSplitter.address, parseEther("1")]),
+      "TransferToSplitter",
+      vShare.iface
+    );
+  });
+
   console.log(`\nETH Splitter Test Summary: ${passed} passed, 0 failed`);
 }
 

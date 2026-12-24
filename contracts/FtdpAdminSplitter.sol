@@ -29,6 +29,7 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
     error NotPendingOwner();
 
     event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferCancelled(address indexed currentOwner, address indexed cancelledPendingOwner);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event SharesUpdated(address indexed shareholder, uint256 oldShares, uint256 newShares, uint256 newTotalShares);
 
@@ -140,23 +141,25 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
 
     function _setShares(address shareholder, uint256 newShares) internal {
         if (shareholder == address(0)) revert ZeroAddress();
-        saveRPS();
+        if (shareholder == address(this)) revert InvalidShareholder();
+        _saveRPS();
         _saveAccrual(shareholder);
         _applyShareDelta(shareholder, newShares);
     }
 
     /**
-     * @notice Batched share update calling `saveRPS()` strictly once, checkpointing all affected
+     * @notice Batched share update calling `_saveRPS()` strictly once, checkpointing all affected
      *         shareholder accruals before mutating shares, and maintaining `activeShareholders`.
      */
     function _setSharesMulti(HolderAndShares[] calldata updates) internal {
         uint256 len = updates.length;
         if (len == 0) return;
 
-        saveRPS();
+        _saveRPS();
         for (uint256 i = 0; i < len; i++) {
             address sh = updates[i].shareholder;
             if (sh == address(0)) revert ZeroAddress();
+            if (sh == address(this)) revert InvalidShareholder();
             _saveAccrual(sh);
         }
         for (uint256 i = 0; i < len; i++) {
@@ -164,19 +167,19 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
         }
     }
 
-    function setShares(address shareholder, uint256 newShares) external onlyOwner {
+    function setShares(address shareholder, uint256 newShares) external onlyOwner nonReentrant {
         _setShares(shareholder, newShares);
     }
 
-    function setSharesMulti(HolderAndShares[] calldata updates) external onlyOwner {
+    function setSharesMulti(HolderAndShares[] calldata updates) external onlyOwner nonReentrant {
         _setSharesMulti(updates);
     }
 
-    function increaseShares(address shareholder, uint256 amount) external onlyOwner {
+    function increaseShares(address shareholder, uint256 amount) external onlyOwner nonReentrant {
         _setShares(shareholder, _shares[shareholder] + amount);
     }
 
-    function decreaseShares(address shareholder, uint256 amount) external onlyOwner {
+    function decreaseShares(address shareholder, uint256 amount) external onlyOwner nonReentrant {
         _setShares(shareholder, _shares[shareholder] - amount);
     }
 
@@ -201,7 +204,7 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
         uint8 v,
         bytes32 r,
         bytes32 s
-    ) external {
+    ) external nonReentrant {
         _setSharesMultiMeta(updates, deadline, abi.encodePacked(r, s, v));
     }
 
@@ -212,7 +215,7 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
         HolderAndShares[] calldata updates,
         uint256 deadline,
         bytes calldata signature
-    ) external {
+    ) external nonReentrant {
         _setSharesMultiMeta(updates, deadline, signature);
     }
 
@@ -243,6 +246,12 @@ contract FtdpAdminSplitter is FtdpBaseSplitter {
         if (newOwner == address(0)) revert ZeroAddress();
         pendingOwner = newOwner;
         emit OwnershipTransferStarted(owner, newOwner);
+    }
+
+    function cancelOwnershipTransfer() external onlyOwner {
+        address cancelled = pendingOwner;
+        pendingOwner = address(0);
+        emit OwnershipTransferCancelled(owner, cancelled);
     }
 
     function acceptOwnership() external {

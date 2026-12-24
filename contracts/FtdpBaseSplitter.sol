@@ -44,6 +44,8 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     uint256 public constant UPSTREAM_STATICCALL_GAS = 50_000;
 
     /// @notice EIP-712 typehash for gasless beneficiary redirection.
+    /// @dev Field order is `(user, beneficiary, deadline, nonce)`. Note that
+    ///      `FtdpAdminSplitter.SET_SHARES_MULTI_TYPEHASH` uses `(updates, nonce, deadline)`.
     bytes32 public constant SET_BENEFICIARY_TYPEHASH =
         keccak256("SetBeneficiary(address user,address beneficiary,uint256 deadline,uint256 nonce)");
 
@@ -54,6 +56,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     error TooManyTokens();
     error InvalidUpstream(address upstream);
     error InvalidBeneficiary();
+    error InvalidShareholder();
     error TokenNotSupported(address token);
     error TokenAlreadySupported(address token);
     error SharesAlreadyIssued();
@@ -162,6 +165,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     }
 
     function setBeneficiary(address newBeneficiary) external {
+        if (!initialized) revert NotInitialized();
         _setBeneficiary(msg.sender, newBeneficiary);
     }
 
@@ -298,6 +302,8 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         return _availableAllotment(shareholder, token, false);
     }
 
+    /// @dev Only non-reverting ERC-20 tokens without pre-debit transfer hooks should be added;
+    ///      there is no token-removal path and a reverting `balanceOf` permanently halts accounting.
     function _addSupportedToken(address token) internal {
         if (totalShares() != 0) revert SharesAlreadyIssued();
         if (_supportedTokensMap[token]) revert TokenAlreadySupported(token);
@@ -326,13 +332,27 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
             if (cursor == address(this)) revert InvalidUpstream(newUpstream);
             if (cursor == address(0)) break;
             if (hops == MAX_UPSTREAM_DEPTH - 1) revert InvalidUpstream(newUpstream);
+            // Require gas headroom so EIP-150 (63/64) cannot silently starve the cycle check.
+            if (gasleft() < UPSTREAM_STATICCALL_GAS + 10_000) revert InvalidUpstream(newUpstream);
+            uint256 gasBefore = gasleft();
             (bool ok, bytes memory ret) =
                 cursor.staticcall{gas: UPSTREAM_STATICCALL_GAS}(abi.encodeWithSignature("upstreamSplitter()"));
-            if (!ok || ret.length != 32) break;
-            cursor = abi.decode(ret, (address));
+            uint256 gasUsed = gasBefore - gasleft();
+            if (!ok) {
+                // Allow minimal non-IFtdpSplitter upstreams that do not implement upstreamSplitter()
+                // (empty revert data, low gas), while rejecting reverting/OOG upstreamSplitter() calls.
+                if (ret.length > 0 || gasUsed >= UPSTREAM_STATICCALL_GAS - 2_000) {
+                    revert InvalidUpstream(newUpstream);
+                }
+                break;
+            }
+            if (ret.length != 32) revert InvalidUpstream(newUpstream);
+            bytes32 raw = abi.decode(ret, (bytes32));
+            if ((uint256(raw) >> 160) != 0) revert InvalidUpstream(newUpstream);
+            cursor = address(uint160(uint256(raw)));
         }
 
-        saveRPS();
+        _saveRPS();
         upstreamSplitter = IFtdpSplitter(newUpstream);
         emit UpstreamSplitterUpdated(newUpstream);
     }
@@ -376,11 +396,17 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     /**
      * @notice Pulls any pending upstream allotment and checkpoints RPS across ALL supported tokens.
      * @dev Uses `continue` on zero unaccounted tokens, isolates per-token upstream pull failures via
-     *      try/catch, guards against `received <= recorded`, and ceiling-accounts distributed tokens
-     *      so sub-unit remainders carry forward safely without insolvency or dust griefing.
+     *      try/catch, and guards against `received <= recorded`. Uses `Math.Rounding.Ceil` on
+     *      `accounted` to prevent phantom RPS double-accounting and preserve solvency: sub-unit
+     *      remainders carry forward only when `deltaRPS == 0`, while `< 1` wei per checkpoint with
+     *      `deltaRPS > 0` (and `< 1` wei per shareholder upon flooring) remains locked as solvency
+     *      dust because `unallocatedBalance` tracks only `totalShares() == 0` funds.
      */
-    function saveRPS() public virtual override {
-        uint256 ts = totalShares();
+    function saveRPS() public virtual override nonReentrant {
+        _saveRPS();
+    }
+
+    function _saveRPS() internal {
         uint256 len = supportedTokens.length;
 
         IFtdpSplitter upstream = upstreamSplitter;
@@ -390,6 +416,8 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
             }
         }
 
+        // Read totalShares() after upstream pulls in case a hook/callback altered share supply.
+        uint256 ts = totalShares();
         for (uint256 i = 0; i < len; i++) {
             _checkpointToken(supportedTokens[i], ts);
         }
@@ -398,7 +426,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     /**
      * @notice Pulls pending upstream allotment and checkpoints RPS for a single supported token.
      */
-    function saveRPSForToken(address token) public virtual {
+    function saveRPSForToken(address token) public virtual nonReentrant {
         if (!tokenSupported(token)) revert TokenNotSupported(token);
         IFtdpSplitter upstream = upstreamSplitter;
         if (address(upstream) != address(0)) {
@@ -416,24 +444,24 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         unallocatedBalance[token] = available - amount;
         _lastRecordedTotalReceipts[token] -= amount;
         emit UnallocatedReleasedToPool(token, amount);
-        saveRPS();
+        _saveRPS();
     }
 
     function _releaseUnallocatedToken(address token) internal {
         if (!tokenSupported(token)) revert TokenNotSupported(token);
         if (totalShares() == 0) revert NoActiveShares();
-        saveRPS();
+        _saveRPS();
         uint256 parked = unallocatedBalance[token];
         if (parked == 0) return;
         unallocatedBalance[token] = 0;
         _lastRecordedTotalReceipts[token] -= parked;
         emit UnallocatedReleasedToPool(token, parked);
-        saveRPS();
+        _saveRPS();
     }
 
     function _releaseAllUnallocated() internal {
         if (totalShares() == 0) revert NoActiveShares();
-        saveRPS();
+        _saveRPS();
         uint256 len = supportedTokens.length;
         for (uint256 i = 0; i < len; i++) {
             address token = supportedTokens[i];
@@ -443,7 +471,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
             _lastRecordedTotalReceipts[token] -= parked;
             emit UnallocatedReleasedToPool(token, parked);
         }
-        saveRPS();
+        _saveRPS();
     }
 
     function _sweepUnallocated(address token, address recipient, uint256 amount) internal {
@@ -478,17 +506,32 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     }
 
     /**
-     * @notice Pulls upstream revenue via `saveRPS()` and checkpoints a shareholder's unrecorded
+     * @notice Pulls upstream revenue via `_saveRPS()` and checkpoints a shareholder's unrecorded
      *         accrual across ALL supported tokens so `rpsAtLastShareChange` is always backed by
      *         realized receipts.
      * @dev Must be called before modifying a shareholder's share count.
      */
-    function saveAccrual(address shareholder) public virtual override {
-        saveRPS();
+    function saveAccrual(address shareholder) public virtual override nonReentrant {
+        _saveRPS();
         _saveAccrual(shareholder);
     }
 
-    function pullFromUpstream(address token) public {
+    /**
+     * @notice Single-pass accrual checkpoint without pulling upstream splitters.
+     * @dev Checkpoints already-realized direct token balances and updates the shareholder's
+     *      `BalanceInfo`, avoiding duplicate upstream pull loops when invoked after `saveRPS()`
+     *      inside share-token `_update` hooks.
+     */
+    function saveAccrualOnly(address shareholder) public virtual override nonReentrant {
+        uint256 ts = totalShares();
+        uint256 len = supportedTokens.length;
+        for (uint256 i = 0; i < len; i++) {
+            _checkpointToken(supportedTokens[i], ts);
+        }
+        _saveAccrual(shareholder);
+    }
+
+    function pullFromUpstream(address token) public nonReentrant {
         IFtdpSplitter upstream = upstreamSplitter;
         if (address(upstream) == address(0)) return;
         upstream.withdrawAll(address(this), token);
@@ -502,6 +545,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
         bool ignoreUpstream
     ) internal {
         if (!tokenSupported(token)) revert TokenNotSupported(token);
+        if (to == address(this)) revert InvalidBeneficiary();
         if (amount == 0) return;
 
         if (!ignoreUpstream) {
@@ -511,7 +555,8 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
                     ? address(this).balance
                     : IERC20(token).balanceOf(address(this));
                 uint256 directAvail = _availableAllotment(shareholder, token, true);
-                if (directBal < amount + unallocatedBalance[token] || amount > directAvail) {
+                uint256 parkedBefore = unallocatedBalance[token];
+                if (directBal < parkedBefore || directBal - parkedBefore < amount || amount > directAvail) {
                     upstream.withdrawAll(address(this), token);
                 }
             }
@@ -562,6 +607,14 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
             }
         }
         uint256 amount = _availableAllotment(shareholder, token, true);
+        uint256 directBal = token == address(0)
+            ? address(this).balance
+            : IERC20(token).balanceOf(address(this));
+        uint256 parked = unallocatedBalance[token];
+        uint256 spendable = directBal > parked ? directBal - parked : 0;
+        if (amount > spendable) {
+            amount = spendable;
+        }
         _withdrawInternal(shareholder, token, beneficiaryOf(shareholder), amount, true);
         return amount;
     }
