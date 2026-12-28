@@ -31,6 +31,12 @@ async function main() {
     assert.strictEqual(await splitter.call("availableAllotment", alice.address, usdc.address), 0n);
     await expectRevert(splitter.tx(alice, "releaseUnallocated()", []), "NotOwner", splitter.iface);
 
+    // P2: sweepUnallocated rejects self-recipient (address(this))
+    await expectRevert(
+      splitter.tx(admin, "sweepUnallocated", [usdc.address, splitter.address, parseUnits("1", 6)]),
+      "InvalidBeneficiary",
+      splitter.iface
+    );
     await splitter.tx(admin, "sweepUnallocated", [usdc.address, treasury.address, parseUnits("200", 6)]);
     assert.strictEqual(await usdc.call("balanceOf", treasury.address), parseUnits("200", 6));
 
@@ -190,9 +196,14 @@ async function main() {
     const predAlice = await factory.call("predictAdminSplitterAddress", alice.address, salt);
     assert.notStrictEqual(predOwner.toLowerCase(), predAlice.toLowerCase());
 
-    // 2-step minter transfer on FtdpShareToken & VotesSplitterShare
+    // 2-step minter transfer + cancelMinterTransfer on VotesSplitterShare
     const share = await env.deploy(owner, "VotesSplitterShare", [false]);
     await share.tx(owner, "init", [a.address, "Vote", "VT", 0, alice.address, admin.address]);
+    await share.tx(admin, "proposeMinter", [nextAdmin.address]);
+    assert.strictEqual((await share.call("pendingMinter")).toLowerCase(), nextAdmin.address.toLowerCase());
+    await share.tx(admin, "cancelMinterTransfer", []);
+    assert.strictEqual((await share.call("pendingMinter")).toLowerCase(), ZeroAddress.toLowerCase());
+    await expectRevert(share.tx(nextAdmin, "acceptMinter", []), "NotPendingMinter", share.iface);
     await share.tx(admin, "proposeMinter", [nextAdmin.address]);
     assert.strictEqual((await share.call("minter")).toLowerCase(), admin.address.toLowerCase());
     await expectRevert(share.tx(alice, "acceptMinter", []), "NotPendingMinter", share.iface);
@@ -294,6 +305,14 @@ async function main() {
     await ercSplitter.tx(alice, "saveAccrualOnly", [alice.address]);
     assert.strictEqual(await ercSplitter.call("availableAllotment", alice.address, usdc.address), parseUnits("200", 6));
     assert.strictEqual(await ercSplitter.call("availableAllotment", bob.address, usdc.address), parseUnits("100", 6));
+
+    // cancelMinterTransfer on FtdpShareToken
+    await shareTok.tx(admin, "proposeMinter", [nextAdmin.address]);
+    assert.strictEqual((await shareTok.call("pendingMinter")).toLowerCase(), nextAdmin.address.toLowerCase());
+    await expectRevert(shareTok.tx(alice, "cancelMinterTransfer", []), "NotMinter", shareTok.iface);
+    await shareTok.tx(admin, "cancelMinterTransfer", []);
+    assert.strictEqual((await shareTok.call("pendingMinter")).toLowerCase(), ZeroAddress.toLowerCase());
+    await expectRevert(shareTok.tx(nextAdmin, "acceptMinter", []), "NotPendingMinter", shareTok.iface);
 
     // cancelAdminTransfer clears pendingAdmin
     await ercSplitter.tx(admin, "transferAdmin", [nextAdmin.address]);

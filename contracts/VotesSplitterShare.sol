@@ -20,6 +20,7 @@ contract VotesSplitterShare is ERC20Votes {
     error TransferToSplitter();
 
     event MinterTransferStarted(address indexed currentMinter, address indexed pendingMinter);
+    event MinterTransferCancelled(address indexed currentMinter, address indexed cancelledPendingMinter);
     event MinterUpdated(address indexed newMinter);
 
     IFtdpSplitter public splitter;
@@ -101,6 +102,13 @@ contract VotesSplitterShare is ERC20Votes {
         if (newMinter == address(0)) revert ZeroAddress();
         pendingMinter = newMinter;
         emit MinterTransferStarted(minter, newMinter);
+    }
+
+    function cancelMinterTransfer() external {
+        if (minter == address(0) || msg.sender != minter) revert NotMinter();
+        address cancelled = pendingMinter;
+        pendingMinter = address(0);
+        emit MinterTransferCancelled(minter, cancelled);
     }
 
     function acceptMinter() external {

@@ -136,6 +136,7 @@ contract FtdpShareToken is ERC20Permit {
     error TransferToSplitter();
 
     event MinterTransferStarted(address indexed currentMinter, address indexed pendingMinter);
+    event MinterTransferCancelled(address indexed currentMinter, address indexed cancelledPendingMinter);
     event MinterUpdated(address indexed newMinter);
 
     IFtdpSplitter public splitter;
@@ -220,6 +221,13 @@ contract FtdpShareToken is ERC20Permit {
         if (newMinter == address(0)) revert ZeroAddress();
         pendingMinter = newMinter;
         emit MinterTransferStarted(minter, newMinter);
+    }
+
+    function cancelMinterTransfer() external {
+        if (minter == address(0) || msg.sender != minter) revert NotMinter();
+        address cancelled = pendingMinter;
+        pendingMinter = address(0);
+        emit MinterTransferCancelled(minter, cancelled);
     }
 
     function acceptMinter() external {

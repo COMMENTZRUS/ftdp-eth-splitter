@@ -43,6 +43,12 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     /// @notice Gas stipend cap for cycle-check staticcalls against candidate upstream splitters.
     uint256 public constant UPSTREAM_STATICCALL_GAS = 50_000;
 
+    /// @notice Per-token gas cap for upstream allotment queries to prevent exponential gas decay.
+    uint256 public constant UPSTREAM_QUERY_GAS = 150_000;
+
+    /// @notice Per-token gas cap for upstream withdrawAll pulls to prevent OOG griefing across tokens.
+    uint256 public constant UPSTREAM_PULL_GAS = 500_000;
+
     /// @notice EIP-712 typehash for gasless beneficiary redirection.
     /// @dev Field order is `(user, beneficiary, deadline, nonce)`. Note that
     ///      `FtdpAdminSplitter.SET_SHARES_MULTI_TYPEHASH` uses `(updates, nonce, deadline)`.
@@ -352,15 +358,19 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
             cursor = address(uint160(uint256(raw)));
         }
 
-        _saveRPS();
+        this.saveRPS();
         upstreamSplitter = IFtdpSplitter(newUpstream);
         emit UpstreamSplitterUpdated(newUpstream);
     }
 
     function _pullUpstreamToken(IFtdpSplitter upstream, address token) internal {
-        try upstream.availableAllotment{gas: gasleft() / 2}(address(this), token) returns (uint256 pending) {
+        uint256 queryGas = gasleft() / 2;
+        if (queryGas > UPSTREAM_QUERY_GAS) queryGas = UPSTREAM_QUERY_GAS;
+        try upstream.availableAllotment{gas: queryGas}(address(this), token) returns (uint256 pending) {
             if (pending > 0) {
-                try upstream.withdrawAll{gas: gasleft() / 2}(address(this), token) {} catch {
+                uint256 pullGas = gasleft() / 2;
+                if (pullGas > UPSTREAM_PULL_GAS) pullGas = UPSTREAM_PULL_GAS;
+                try upstream.withdrawAll{gas: pullGas}(address(this), token) {} catch {
                     emit UpstreamPullFailed(address(upstream), token);
                 }
             }
@@ -477,6 +487,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
     function _sweepUnallocated(address token, address recipient, uint256 amount) internal {
         if (!tokenSupported(token)) revert TokenNotSupported(token);
         if (recipient == address(0)) revert ZeroAddress();
+        if (recipient == address(this)) revert InvalidBeneficiary();
         uint256 available = unallocatedBalance[token];
         if (amount == 0 || amount > available) revert InsufficientUnallocated(amount, available);
 
