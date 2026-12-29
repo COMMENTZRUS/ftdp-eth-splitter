@@ -653,6 +653,7 @@ abstract contract FtdpBaseSplitter is IFtdpSplitter, EIP712, Nonces, ReentrancyG
 
     function _recoverNonSplitToken(address token, address recipient, uint256 amount) internal {
         if (recipient == address(0)) revert ZeroAddress();
+        if (recipient == address(this)) revert InvalidBeneficiary();
         if (tokenSupported(token)) revert TokenIsSupported(token);
         if (token == address(0)) {
             (bool ok, ) = payable(recipient).call{value: amount}("");
